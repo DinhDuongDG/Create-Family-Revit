@@ -137,6 +137,8 @@ namespace FamilyAgent.Core
         public List<SolidPrimitive> Cuts { get; set; }
         public PartArray Array { get; set; }
         public PartAnchor Anchor { get; set; }
+        public string Detail { get; set; }
+        public string Subcategory { get; set; }
     }
 
     public sealed class FamilyParameter
@@ -166,6 +168,7 @@ namespace FamilyAgent.Core
         public string SystemType { get; set; }
         public string Shape { get; set; }
         public string Direction { get; set; }
+        public string Host { get; set; }
         public Vec3 Origin { get; set; }
         public Vec3 DirectionVector { get; set; }
         public Num? Width { get; set; }
@@ -176,6 +179,13 @@ namespace FamilyAgent.Core
         public Num? PressureDrop { get; set; }
     }
 
+    /// <summary>One exported Family Type: a name and the driver values it takes.</summary>
+    public sealed class FamilyTypeSpec
+    {
+        public string Name { get; set; }
+        public Dictionary<string, double> Values { get; set; } = new Dictionary<string, double>();
+    }
+
     public sealed class FamilySpec
     {
         public string SchemaVersion { get; set; }
@@ -183,6 +193,8 @@ namespace FamilyAgent.Core
         public string TypeName { get; set; }
         public string Category { get; set; }
         public string Template { get; set; }
+        /// <summary>Elbow / Tee / Cross / Transition / Union / Other, for MEP fittings.</summary>
+        public string PartType { get; set; }
         public string Units { get; set; }
         public string RevitVersion { get; set; }
         public int? Lod { get; set; }
@@ -191,6 +203,7 @@ namespace FamilyAgent.Core
         public List<FamilyPart> Parts { get; set; } = new List<FamilyPart>();
         public List<MepConnector> Connectors { get; set; } = new List<MepConnector>();
         public List<MaterialDef> Materials { get; set; }
+        public List<FamilyTypeSpec> Types { get; set; } = new List<FamilyTypeSpec>();
         public List<string> Notes { get; set; }
     }
 

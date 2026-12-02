@@ -18,6 +18,7 @@ namespace FamilyAgent.Addin
         private static List<Element> CreateGeometry(
             Document document,
             ResolvedModel model,
+            CoreParameterSet parameters,
             IDictionary<string, MaterialDef> materials,
             List<string> warnings,
             IDictionary<long, ResolvedPart> partByForm,
@@ -52,7 +53,7 @@ namespace FamilyAgent.Addin
                     warnings,
                     materialCache);
 
-                ApplyVisibilitySettings(document, body, part);
+                ApplyVisibilitySettings(document, body, part, warnings);
                 forms.Add(body);
                 if (partByForm != null && body.Id != ElementId.InvalidElementId)
                 {
@@ -141,9 +142,12 @@ namespace FamilyAgent.Addin
                         }
                         else if (hasCuts)
                         {
-                            // Revit voids cut every intersecting solid, not only their host.
-                            // A per-part boolean keeps the cut local, exactly like the studio.
-                            body = CreateBooleanBody(document, part, offset, warnings);
+                            // Native host + void cutters keeps the form an Extrusion, which is
+                            // the only shape whose faces can be locked to reference planes.
+                            // Voids cut every form they touch, so only use them when the cut
+                            // stays inside this part; the boolean covers the rest.
+                            body = TryCreateVoidCutBody(document, part, offset, warnings) ??
+                                   CreateBooleanBody(document, part, offset, warnings);
                         }
                         else if (hasInnerRadius)
                         {
@@ -170,6 +174,11 @@ namespace FamilyAgent.Addin
                         failedParts?.Add($"{label}: {ex.Message}");
                     }
                 }
+            }
+
+            if (string.Equals(model.Category, "Cable Tray Fitting", StringComparison.OrdinalIgnoreCase))
+            {
+                CreateCableTrayPlanLines(document, model, parameters, warnings);
             }
 
             return forms;
@@ -276,6 +285,124 @@ namespace FamilyAgent.Addin
                 if (item is Solid solid && solid.Volume > 1e-9) return solid;
             }
             return null;
+        }
+
+        /// <summary>
+        /// Builds a plate as a native extrusion and punches its cuts with void extrusions
+        /// instead of a boolean. Only an Extrusion can have its faces locked to reference
+        /// planes, so this is what keeps webs, rungs and incline segments parametric instead
+        /// of turning them into FreeFormElements. Voids cut every form they touch, so the
+        /// build falls back to the boolean when a cut reaches outside its own part.
+        /// </summary>
+        private static Element TryCreateVoidCutBody(
+            Document document,
+            ResolvedPart part,
+            Vec3d offset,
+            List<string> warnings)
+        {
+            if (part.Solid.Kind != "prism" && part.Solid.Kind != "box") return null;
+            if (part.Cuts.Count == 0) return null;
+            if (!CutsStayInside(part)) return null;
+
+            Element body;
+            try
+            {
+                body = CreateForm(document, part.Solid, offset, true);
+            }
+            catch (Exception ex)
+            {
+                warnings.Add($"Void host for \"{part.Id}\" failed: {ex.Message}");
+                return null;
+            }
+
+            if (body == null) return null;
+
+            var voids = 0;
+            foreach (var cut in part.Cuts)
+            {
+                try
+                {
+                    if (CreateForm(document, cut, offset, false) != null) voids += 1;
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add($"Void cut on \"{part.Id}\" failed: {ex.Message}");
+                }
+            }
+
+            if (voids == 0)
+            {
+                TryDelete(document, body);
+                return null;
+            }
+
+            if (voids < part.Cuts.Count)
+            {
+                warnings.Add(
+                    $"Part \"{part.Id}\": {part.Cuts.Count - voids} void cut(s) could not be created.");
+            }
+
+            return body;
+        }
+
+        /// <summary>
+        /// True when a cut can only punch its own part: it must stay inside on the two
+        /// in-plane axes and may only poke through the third (the plate normal). The through
+        /// axis is the shortest one, which is how a bolt hole "thickness + 2 mm" cutter is
+        /// recognised as a hole rather than a notch.
+        /// </summary>
+        private static bool CutsStayInside(ResolvedPart part)
+        {
+            const double insideTolerance = 0.3;
+            const double throughOvershoot = 3.0;
+
+            Bounds3 host;
+            try
+            {
+                host = GeometryResolver.BoundsOf(part.Solid);
+            }
+            catch
+            {
+                return false;
+            }
+
+            if (!host.IsValid) return false;
+
+            var hostMin = new[] { host.MinX, host.MinY, host.MinZ };
+            var hostMax = new[] { host.MaxX, host.MaxY, host.MaxZ };
+
+            foreach (var cut in part.Cuts)
+            {
+                Bounds3 box;
+                try
+                {
+                    box = GeometryResolver.BoundsOf(cut);
+                }
+                catch
+                {
+                    return false;
+                }
+
+                if (!box.IsValid) return false;
+
+                var min = new[] { box.MinX, box.MinY, box.MinZ };
+                var max = new[] { box.MaxX, box.MaxY, box.MaxZ };
+
+                var through = 0;
+                for (var axis = 1; axis < 3; axis += 1)
+                {
+                    if (max[axis] - min[axis] < max[through] - min[through]) through = axis;
+                }
+
+                for (var axis = 0; axis < 3; axis += 1)
+                {
+                    var overshoot = axis == through ? throughOvershoot : insideTolerance;
+                    if (min[axis] < hostMin[axis] - overshoot) return false;
+                    if (max[axis] > hostMax[axis] + overshoot) return false;
+                }
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -815,6 +942,18 @@ namespace FamilyAgent.Addin
                     $"Prism \"{part.Id}\": cut {index + 1} {reason}; kept the part native and skipped this cut.");
             }
 
+            // A cut that cannot be an inner loop is not lost: the part falls back to the
+            // generic boolean path unless the prism is too thin for booleans to be safe.
+            bool FallbackToBoolean(int index, string reason, double remainingMm = double.PositiveInfinity)
+            {
+                if (PrismCutPolicy.IsTooThinForBoolean(high - low, remainingMm))
+                {
+                    Skip(index, reason + " and the plate is too thin for a boolean");
+                    return false;
+                }
+                return true;
+            }
+
             for (var index = 0; index < part.Cuts.Count; index += 1)
             {
                 var cut = part.Cuts[index];
@@ -822,7 +961,7 @@ namespace FamilyAgent.Addin
                 {
                     if (cut.Axis != normalAxis || cut.Radius <= 0)
                     {
-                        Skip(index, "is not a perpendicular circular hole");
+                        if (FallbackToBoolean(index, "is not a perpendicular circular hole")) return false;
                         continue;
                     }
 
@@ -830,9 +969,11 @@ namespace FamilyAgent.Addin
                     var normalEnd = normal + cut.Height;
                     var cutLow = Math.Min(normal, normalEnd);
                     var cutHigh = Math.Max(normal, normalEnd);
-                    if (cutLow > low + 0.5 || cutHigh < high - 0.5)
+                    if (cutLow > low + 0.01 || cutHigh < high - 0.01)
                     {
-                        Skip(index, "does not pass through the prism thickness");
+                        var remaining = PrismCutPolicy.RemainingForBlindCut(low, high, cutLow, cutHigh);
+                        if (FallbackToBoolean(index, "does not pass through the prism thickness", remaining))
+                            return false;
                         continue;
                     }
 
@@ -840,7 +981,7 @@ namespace FamilyAgent.Addin
                     var b = PlaneB(plane, cut.Base);
                     if (!PointInPolygon(a, b, points))
                     {
-                        Skip(index, "is outside the outer profile");
+                        if (FallbackToBoolean(index, "is outside the outer profile")) return false;
                         continue;
                     }
 
@@ -857,7 +998,8 @@ namespace FamilyAgent.Addin
                     }
                     if (tooClose)
                     {
-                        Skip(index, "is closer than 0.8 mm to the outer profile");
+                        if (FallbackToBoolean(index, "is closer than 0.8 mm to the outer profile"))
+                            return false;
                         continue;
                     }
 
@@ -874,7 +1016,7 @@ namespace FamilyAgent.Addin
                     }
                     if (overlaps)
                     {
-                        Skip(index, "overlaps another hole");
+                        if (FallbackToBoolean(index, "overlaps another hole")) return false;
                         continue;
                     }
 
@@ -885,7 +1027,7 @@ namespace FamilyAgent.Addin
                 if (cut.Kind != "box") return false;
                 if (Math.Abs(cut.RotationZ) > 1e-6)
                 {
-                    Skip(index, "is rotated");
+                    if (FallbackToBoolean(index, "is rotated")) return false;
                     continue;
                 }
 
@@ -923,10 +1065,13 @@ namespace FamilyAgent.Addin
                         break;
                 }
 
-                if (Math.Min(normalLow, normalHigh) > low + 0.5 ||
-                    Math.Max(normalLow, normalHigh) < high - 0.5)
+                if (Math.Min(normalLow, normalHigh) > low + 0.01 ||
+                    Math.Max(normalLow, normalHigh) < high - 0.01)
                 {
-                    Skip(index, "does not pass through the prism thickness");
+                    var remaining = PrismCutPolicy.RemainingForBlindCut(
+                        low, high, normalLow, normalHigh);
+                    if (FallbackToBoolean(index, "does not pass through the prism thickness", remaining))
+                        return false;
                     continue;
                 }
 
@@ -990,7 +1135,10 @@ namespace FamilyAgent.Addin
                         continue;
                     }
 
-                    Skip(index, "crosses the outer profile and could not be baked into the prism");
+                    if (FallbackToBoolean(
+                            index,
+                            "crosses the outer profile and could not be baked into the prism"))
+                        return false;
                     continue;
                 }
 
@@ -1006,7 +1154,7 @@ namespace FamilyAgent.Addin
                 }
                 if (overlapsRectangle)
                 {
-                    Skip(index, "overlaps another hole");
+                    if (FallbackToBoolean(index, "overlaps another hole")) return false;
                     continue;
                 }
 
@@ -2323,23 +2471,418 @@ namespace FamilyAgent.Addin
                 endRad);
         }
 
+        /// <summary>
+        /// A family connector must be hosted by a planar reference. A cable-ladder
+        /// opening is hollow, so there is no solid face at its centre. Create an
+        /// invisible reference plane through the connector origin with the connector
+        /// direction as normal; no visible "host tab" solid is needed.
+        /// </summary>
+        private static ReferencePlane CreateConnectorHostPlane(
+            Document document,
+            XYZ origin,
+            XYZ direction,
+            out string diagnosis)
+        {
+            diagnosis = string.Empty;
+            var view = document.ActiveView
+                ?? new FilteredElementCollector(document)
+                    .OfClass(typeof(View3D))
+                    .Cast<View3D>()
+                    .FirstOrDefault(candidate => !candidate.IsTemplate)
+                ?? new FilteredElementCollector(document)
+                    .OfClass(typeof(View))
+                    .Cast<View>()
+                    .FirstOrDefault(candidate => !candidate.IsTemplate);
+
+            if (view == null)
+            {
+                diagnosis = "no view available for a reference plane";
+                return null;
+            }
+
+            var helper = Math.Abs(direction.Z) < 0.9 ? XYZ.BasisZ : XYZ.BasisX;
+            var lineDir = direction.CrossProduct(helper);
+            if (lineDir.GetLength() < 1e-9) lineDir = direction.CrossProduct(XYZ.BasisY);
+            if (lineDir.GetLength() < 1e-9) lineDir = direction.CrossProduct(XYZ.BasisX);
+            lineDir = lineDir.Normalize();
+
+            // Keep the datum line short and centred on the connector origin.
+            // Revit places the connector at one end/midpoint of this line; the old
+            // 300 mm line pushed it hundreds of millimetres away from the studio origin.
+            var halfLine = 1.0 / MmPerFoot;
+            var bubbleEnd = origin - lineDir * halfLine;
+            var freeEnd = origin + lineDir * halfLine;
+
+            var candidates = new[]
+            {
+                direction.CrossProduct(lineDir),
+                lineDir.CrossProduct(direction),
+                direction,
+                -direction,
+            };
+
+            foreach (var candidate in candidates)
+            {
+                if (candidate.GetLength() < 1e-9) continue;
+
+                ReferencePlane plane = null;
+                try
+                {
+                    plane = document.FamilyCreate.NewReferencePlane(
+                        bubbleEnd, freeEnd, candidate.Normalize(), view);
+                }
+                catch (Exception ex)
+                {
+                    diagnosis = "NewReferencePlane: " + ex.Message;
+                    continue;
+                }
+
+                var normal = plane.Normal;
+                if (normal == null || normal.GetLength() < 1e-9)
+                {
+                    TryDelete(document, plane);
+                    diagnosis = "reference plane has no normal";
+                    continue;
+                }
+
+                var dot = normal.Normalize().DotProduct(direction);
+                if (dot > 0.95)
+                {
+                    try { plane.Name = "Family Agent Connector Host"; } catch { }
+                    diagnosis = $"plane normal dot={Math.Round(dot, 3)}";
+                    return plane;
+                }
+
+                TryDelete(document, plane);
+            }
+
+            diagnosis = "no reference plane normal aligned with the connector direction";
+            return null;
+        }
+
+        /// <summary>
+        /// Revit connectors require a planar face, not a reference plane. Create a
+        /// thin host solid at the connector origin, hidden in every view, and use its
+        /// face. It never appears in the studio or in the rendered family.
+        /// </summary>
+        private static Element CreateConnectorHostTab(
+            Document document,
+            XYZ origin,
+            XYZ direction,
+            double widthMm,
+            double heightMm,
+            IList<Element> forms,
+            bool fullSize)
+        {
+            // A small tab is enough for the connector coordinate system; Revit does
+            // not require the host face to be as large as the connector profile.
+            var width = fullSize ? Math.Max(12.0, widthMm) : 12.0;
+            var height = fullSize ? Math.Max(12.0, heightMm) : 12.0;
+            const double thickness = 2.0;
+            var ox = origin.X * MmPerFoot;
+            var oy = origin.Y * MmPerFoot;
+            var oz = origin.Z * MmPerFoot;
+
+            Vec3d boxOrigin;
+            Vec3d size;
+            if (Math.Abs(direction.X) >= Math.Abs(direction.Y) &&
+                Math.Abs(direction.X) >= Math.Abs(direction.Z))
+            {
+                var sign = direction.X >= 0 ? 1.0 : -1.0;
+                size = new Vec3d(thickness, width, height);
+                // ResolvedSolid.Origin is the box CENTRE, so half the thickness keeps
+                // one face exactly on the connector origin with the body behind it.
+                boxOrigin = new Vec3d(ox + sign * thickness / 2.0, oy, oz - height / 2.0);
+            }
+            else if (Math.Abs(direction.Y) >= Math.Abs(direction.Z))
+            {
+                var sign = direction.Y >= 0 ? 1.0 : -1.0;
+                size = new Vec3d(width, thickness, height);
+                boxOrigin = new Vec3d(ox, oy + sign * thickness / 2.0, oz - height / 2.0);
+            }
+            else
+            {
+                var sign = direction.Z >= 0 ? 1.0 : -1.0;
+                size = new Vec3d(width, height, thickness);
+                // Z is the exception: an extrusion uses origin.Z as the BOTTOM of the box.
+                boxOrigin = new Vec3d(ox, oy, oz - (sign >= 0 ? thickness : 0));
+            }
+
+            var solid = new ResolvedSolid
+            {
+                Kind = "box",
+                Origin = boxOrigin,
+                Size = size,
+                RotationZ = 0,
+                CornerRadius = 0,
+            };
+
+            var tab = CreateForm(document, solid, new Vec3d(0, 0, 0), true);
+            if (tab == null) return null;
+
+            try { tab.Name = "Family Agent Connector Host"; } catch { }
+            try
+            {
+                if (tab is GenericForm form)
+                {
+                    form.SetVisibility(new FamilyElementVisibility(FamilyElementVisibilityType.Model)
+                    {
+                        IsShownInCoarse = false,
+                        IsShownInMedium = false,
+                        IsShownInFine = false,
+                        IsShownInFrontBack = false,
+                        IsShownInLeftRight = false,
+                        IsShownInPlanRCPCut = false,
+                    });
+                }
+            }
+            catch
+            {
+                // A hidden host is best effort; the connector can still use the face.
+            }
+
+            try
+            {
+                document.ActiveView?.HideElements(new List<ElementId> { tab.Id });
+            }
+            catch
+            {
+                // Hiding in the active view is cosmetic; the host face remains valid.
+            }
+
+            forms.Add(tab);
+            return tab;
+        }
+
+        private static double ConnectorValue(Num? value, double fallback, CoreParameterSet parameters)
+        {
+            if (value == null) return fallback;
+            var number = value.Value;
+            if (!number.IsExpression) return number.Value;
+            try { return Expression.Evaluate(number.Expression, parameters.Lookup); }
+            catch { return fallback; }
+        }
+
+        private static void ResolveConnectorFrame(
+            MepConnector connector,
+            CoreParameterSet parameters,
+            out XYZ origin,
+            out XYZ direction,
+            out XYZ widthAxis,
+            out double widthMm,
+            out double heightMm,
+            out bool isRound)
+        {
+            origin = new XYZ(
+                Ft(ConnectorValue(connector.Origin.X, 0, parameters)),
+                Ft(ConnectorValue(connector.Origin.Y, 0, parameters)),
+                Ft(ConnectorValue(connector.Origin.Z, 0, parameters)));
+            direction = new XYZ(
+                ConnectorValue(connector.DirectionVector.X, 0, parameters),
+                ConnectorValue(connector.DirectionVector.Y, 0, parameters),
+                ConnectorValue(connector.DirectionVector.Z, -1, parameters));
+            if (direction.GetLength() < 1e-9) direction = new XYZ(0, 0, -1);
+            direction = direction.Normalize();
+
+            isRound = !string.Equals(
+                connector.Shape, "rectangular", StringComparison.OrdinalIgnoreCase);
+            widthMm = isRound
+                ? ConnectorValue(connector.Diameter, 50, parameters)
+                : ConnectorValue(connector.Width, 200, parameters);
+            heightMm = isRound
+                ? widthMm
+                : ConnectorValue(connector.Height, 200, parameters);
+
+            var up = Math.Abs(direction.Z) < 0.9 ? XYZ.BasisZ : XYZ.BasisY;
+            widthAxis = up.CrossProduct(direction);
+            if (widthAxis.GetLength() < 1e-9)
+            {
+                widthAxis = XYZ.BasisX.CrossProduct(direction);
+            }
+            if (widthAxis.GetLength() < 1e-9) widthAxis = XYZ.BasisY;
+            widthAxis = widthAxis.Normalize();
+
+            // The face width axis must stay the same for both connector directions
+            // on the same plane; do not flip it with the flow sign.
+            if (Math.Abs(widthAxis.X) >= Math.Abs(widthAxis.Y) &&
+                Math.Abs(widthAxis.X) >= Math.Abs(widthAxis.Z))
+            {
+                if (widthAxis.X < 0) widthAxis = -widthAxis;
+            }
+            else if (Math.Abs(widthAxis.Y) >= Math.Abs(widthAxis.Z))
+            {
+                if (widthAxis.Y < 0) widthAxis = -widthAxis;
+            }
+            else if (widthAxis.Z < 0)
+            {
+                widthAxis = -widthAxis;
+            }
+        }
+
+        /// <summary>
+        /// Revit reports ConnectorElement.Origin either as the profile centre or as one of
+        /// its four corners, and which one depends on the host face. Try every reading and
+        /// keep the one closest to where the connector is supposed to sit.
+        /// </summary>
+        private static XYZ ProfileCentre(
+            ConnectorElement element,
+            bool isRound,
+            XYZ widthAxis,
+            XYZ heightAxis,
+            double halfWidth,
+            double halfHeight,
+            XYZ target,
+            out string reading)
+        {
+            reading = "centre";
+            if (element == null) return target;
+
+            var best = element.Origin;
+            var bestDistance = best.DistanceTo(target);
+            if (isRound) return best;
+
+            foreach (var sx in new[] { -1.0, 1.0 })
+            {
+                foreach (var sy in new[] { -1.0, 1.0 })
+                {
+                    var point = element.Origin +
+                                widthAxis * (sx * halfWidth) +
+                                heightAxis * (sy * halfHeight);
+                    var distance = point.DistanceTo(target);
+                    if (distance >= bestDistance - 1e-9) continue;
+
+                    best = point;
+                    bestDistance = distance;
+                    reading = sx > 0 ? (sy > 0 ? "corner++" : "corner+-") : (sy > 0 ? "corner-+" : "corner--");
+                }
+            }
+
+            return best;
+        }
+
+        private static string FormatPoint(XYZ point)
+        {
+            if (point == null) return "?";
+
+            return $"{Math.Round(point.X * MmPerFoot, 1)}, " +
+                   $"{Math.Round(point.Y * MmPerFoot, 1)}, " +
+                   $"{Math.Round(point.Z * MmPerFoot, 1)}";
+        }
+
+        private static string ConnectorKey(MepConnector connector)
+        {
+            var key = connector?.Id;
+            if (string.IsNullOrWhiteSpace(key)) key = connector?.Name;
+            return key ?? string.Empty;
+        }
+
+        /// <summary>
+        /// Builds one hidden host tab per connector and returns it by connector id. The
+        /// connector step must use ITS OWN tab: searching every form for the nearest face
+        /// attaches connectors to the flange or rung that happens to be closer.
+        /// </summary>
+        private static Dictionary<string, Element> CreateConnectorHosts(
+            Document document,
+            FamilySpec spec,
+            CoreParameterSet parameters,
+            IList<Element> forms,
+            IDictionary<long, ResolvedPart> partByForm,
+            List<string> warnings)
+        {
+            var hosts = new Dictionary<string, Element>(StringComparer.OrdinalIgnoreCase);
+            if (spec.Connectors == null || spec.Connectors.Count == 0) return hosts;
+
+            foreach (var connector in spec.Connectors)
+            {
+                try
+                {
+                    ResolveConnectorFrame(
+                        connector, parameters, out var origin, out var direction,
+                        out var widthAxis, out var widthMm, out var heightMm, out _);
+
+                    // Build the tab on the spec centre. CreateConnectors measures where
+                    // Revit anchors the profile and moves the tab itself.
+                    var tab = CreateConnectorHostTab(
+                        document, origin, direction, widthMm, heightMm, forms, false);
+                    if (tab == null)
+                    {
+                        warnings.Add(
+                            $"Connector \"{connector.Id ?? connector.Name}\" host stub could not be built");
+                        continue;
+                    }
+
+                    if (partByForm != null)
+                    {
+                        partByForm[tab.Id.Value] = new ResolvedPart
+                        {
+                            Id = "connector-host-" + (connector.Id ?? connector.Name),
+                            Name = "Connector Host",
+                            Cuts = new List<ResolvedSolid>(),
+                        };
+                    }
+
+                    hosts[ConnectorKey(connector)] = tab;
+                }
+                catch (Exception ex)
+                {
+                    warnings.Add($"Connector host \"{connector.Id ?? connector.Name}\" failed: {ex.Message}");
+                }
+            }
+
+            return hosts;
+        }
+
+        /// <summary>
+        /// Planar faces of the connector's own tab, ordered by how close their plane is to
+        /// the spec origin along the flow direction: the near face first, the opposite one
+        /// second, so the caller can fall back without touching any other form.
+        /// </summary>
+        private static List<PlanarFace> ConnectorFacesOf(
+            Element tab,
+            XYZ origin,
+            XYZ direction,
+            out string diagnosis)
+        {
+            var faces = new List<PlanarFace>();
+            diagnosis = "no host tab";
+
+            var solid = tab == null ? null : SolidOf(tab);
+            if (solid == null) return faces;
+
+            var seen = new List<PlanarFace>();
+            var parallel = 0;
+            foreach (Face candidate in solid.Faces)
+            {
+                var face = candidate as PlanarFace;
+                if (face == null || face.Reference == null) continue;
+
+                var normal = face.FaceNormal;
+                if (normal.GetLength() < 1e-9) continue;
+
+                if (Math.Abs(normal.Normalize().DotProduct(direction)) < 0.95) continue;
+                parallel += 1;
+                seen.Add(face);
+            }
+
+            faces = seen
+                .OrderBy(face => Math.Abs(face.Origin.Subtract(origin).DotProduct(direction)))
+                .ToList();
+
+            diagnosis =
+                $"tabFaces={solid.Faces.Size}, parallel={parallel}, " +
+                $"nearest={Math.Round(Math.Abs(faces[0].Origin.Subtract(origin).DotProduct(direction)) * MmPerFoot, 2)}mm";
+            return faces;
+        }
+
         private static int CreateConnectors(
             Document document,
             FamilySpec spec,
             CoreParameterSet parameters,
             IList<Element> forms,
+            IDictionary<string, Element> hosts,
             List<string> warnings)
         {
             if (spec.Connectors == null || spec.Connectors.Count == 0) return 0;
-
-            double Value(Num? value, double fallback)
-            {
-                if (value == null) return fallback;
-                var number = value.Value;
-                if (!number.IsExpression) return number.Value;
-                try { return Expression.Evaluate(number.Expression, parameters.Lookup); }
-                catch { return fallback; }
-            }
 
             var created = 0;
             using (var transaction = SilentTransaction(
@@ -2353,38 +2896,130 @@ namespace FamilyAgent.Addin
                 {
                     try
                     {
-                        var origin = new XYZ(
-                            Ft(Value(connector.Origin.X, 0)),
-                            Ft(Value(connector.Origin.Y, 0)),
-                            Ft(Value(connector.Origin.Z, 0)));
-                        var direction = new XYZ(
-                            Value(connector.DirectionVector.X, 0),
-                            Value(connector.DirectionVector.Y, 0),
-                            Value(connector.DirectionVector.Z, -1));
-                        if (direction.GetLength() < 1e-9) direction = new XYZ(0, 0, -1);
-                        direction = direction.Normalize();
+                        ResolveConnectorFrame(
+                            connector, parameters, out var origin, out var direction,
+                            out var widthAxis, out var widthMm, out var heightMm, out var isRound);
 
-                        Element host;
-                        string diagnosis;
-                        var face = FindConnectorFace(forms, origin, direction, out host, out diagnosis);
-                        if (face == null)
+                        // Use the connector's own hidden tab, placed on the spec origin.
+                        // The tab is a plain box built from the spec centre; no width/2
+                        // pre-shift, because where Revit anchors the profile is measured
+                        // below instead of assumed.
+                        hosts.TryGetValue(ConnectorKey(connector), out var tab);
+                        if (tab == null)
+                        {
+                            tab = CreateConnectorHostTab(
+                                document, origin, direction, widthMm, heightMm, forms, false);
+                        }
+
+                        if (tab == null)
                         {
                             warnings.Add(
-                                $"Connector \"{connector.Id ?? connector.Name}\" found no face at its origin ({diagnosis})");
+                                $"Connector \"{connector.Id ?? connector.Name}\" has no host tab");
                             continue;
                         }
 
-                        var shape = string.Equals(
-                            connector.Shape, "rectangular", StringComparison.OrdinalIgnoreCase)
-                            ? ConnectorProfileType.Rectangular
-                            : ConnectorProfileType.Round;
+                        document.Regenerate();
 
-                        var element = CreateConnectorElement(
-                            document, connector.SystemType, shape, face.Reference);
-                        if (element == null)
+                        var shape = isRound
+                            ? ConnectorProfileType.Round
+                            : ConnectorProfileType.Rectangular;
+
+                        var candidates = ConnectorFacesOf(tab, origin, direction, out var diagnosis);
+                        if (candidates.Count == 0)
                         {
-                            warnings.Add($"Connector \"{connector.Id ?? connector.Name}\" was rejected by Revit");
+                            warnings.Add(
+                                $"Connector \"{connector.Id ?? connector.Name}\" found no host face on its tab ({diagnosis})");
                             continue;
+                        }
+
+                        // Put the face origin exactly on the spec origin first.
+                        var align = origin.Subtract(candidates[0].Origin);
+                        if (align.GetLength() > 1e-9)
+                        {
+                            ElementTransformUtils.MoveElement(document, tab.Id, align);
+                            document.Regenerate();
+                            candidates = ConnectorFacesOf(tab, origin, direction, out diagnosis);
+                            if (candidates.Count == 0)
+                            {
+                                warnings.Add(
+                                    $"Connector \"{connector.Id ?? connector.Name}\" lost its tab face after moving ({diagnosis})");
+                                continue;
+                            }
+                        }
+
+                        // Probe once to learn where Revit anchors the profile: on the face
+                        // origin (centre case) or at a profile corner (rectangle case).
+                        var probe = CreateConnectorElement(
+                            document, connector.SystemType, shape, candidates[0].Reference);
+                        if (probe == null)
+                        {
+                            warnings.Add(
+                                $"Connector \"{connector.Id ?? connector.Name}\" was rejected by Revit ({diagnosis})");
+                            continue;
+                        }
+
+                        // Read where Revit actually put the profile: it reports either the
+                        // centre or one of the four corners, and the choice depends on the
+                        // host face, so measure all five readings and keep the closest.
+                        var faceOrigin = candidates[0].Origin;
+                        var heightAxisUnit = direction.CrossProduct(widthAxis);
+                        if (heightAxisUnit.GetLength() < 1e-9) heightAxisUnit = direction.CrossProduct(XYZ.BasisZ);
+                        heightAxisUnit = heightAxisUnit.Normalize();
+
+                        var halfWidth = Ft(widthMm / 2.0);
+                        var halfHeight = Ft(heightMm / 2.0);
+
+                        var element = probe;
+                        var connectorCenter = ProfileCentre(
+                            element, isRound, widthAxis, heightAxisUnit, halfWidth, halfHeight,
+                            origin, out var anchorKind);
+                        var bestOffset = connectorCenter.DistanceTo(origin);
+                        var probeOrigin = probe.Origin;
+                        var correction = 0.0;
+
+                        if (bestOffset > 1.0 / MmPerFoot)
+                        {
+                            // Move the hidden tab by the measured error and rebuild once.
+                            var move = origin.Subtract(connectorCenter);
+                            correction = move.GetLength() * MmPerFoot;
+                            TryDelete(document, probe);
+                            ElementTransformUtils.MoveElement(document, tab.Id, move);
+                            document.Regenerate();
+
+                            candidates = ConnectorFacesOf(tab, origin, direction, out diagnosis);
+                            if (candidates.Count == 0)
+                            {
+                                warnings.Add(
+                                    $"Connector \"{connector.Id ?? connector.Name}\" lost its tab face after the correction move ({diagnosis})");
+                                continue;
+                            }
+
+                            element = CreateConnectorElement(
+                                document, connector.SystemType, shape, candidates[0].Reference);
+                            if (element == null)
+                            {
+                                warnings.Add(
+                                    $"Connector \"{connector.Id ?? connector.Name}\" was rejected by Revit after the correction move ({diagnosis})");
+                                continue;
+                            }
+
+                            connectorCenter = ProfileCentre(
+                                element, isRound, widthAxis, heightAxisUnit, halfWidth, halfHeight,
+                                origin, out anchorKind);
+                            bestOffset = connectorCenter.DistanceTo(origin);
+                        }
+
+                        if (bestOffset > 1.0 / MmPerFoot)
+                        {
+                            warnings.Add(
+                                $"Cổng \"{connector.Id ?? connector.Name}\" lệch " +
+                                $"{Math.Round(bestOffset * MmPerFoot, 1)} mm so với gốc spec " +
+                                $"(reading={anchorKind}, " +
+                                $"correction={Math.Round(correction, 1)}mm, " +
+                                $"spec=({FormatPoint(origin)}), " +
+                                $"face=({FormatPoint(faceOrigin)}), " +
+                                $"element=({FormatPoint(element.Origin)}), " +
+                                $"tried=({FormatPoint(probeOrigin)}), {diagnosis})");
                         }
 
                         // Associate connector dimensions and MEP properties to Family Parameters
@@ -2433,80 +3068,12 @@ namespace FamilyAgent.Addin
                 var status = transaction.Commit();
                 if (status != TransactionStatus.Committed)
                 {
-                    warnings.Add($"MEP connectors were rolled back ({status})");
+                    warnings.Add($"Connector MEP đã bị hoàn tác ({status})");
                     return 0;
                 }
             }
 
             return created;
-        }
-
-        private static PlanarFace FindConnectorFace(
-            IList<Element> forms,
-            XYZ origin,
-            XYZ direction,
-            out Element host,
-            out string diagnosis)
-        {
-            host = null;
-            PlanarFace best = null;
-            var bestDist = double.PositiveInfinity;
-            var bestAlong = double.NegativeInfinity;
-            var maxDistance = 300.0 / MmPerFoot;
-            var faces = 0;
-            var noReference = 0;
-            var alignedCount = 0;
-            var inRange = 0;
-
-            foreach (var form in forms)
-            {
-                var solid = SolidOf(form);
-                if (solid == null) continue;
-
-                foreach (Face candidate in solid.Faces)
-                {
-                    faces += 1;
-                    var face = candidate as PlanarFace;
-                    if (face == null) continue;
-                    if (face.Reference == null)
-                    {
-                        noReference += 1;
-                        continue;
-                    }
-
-                    var normal = face.FaceNormal;
-                    if (normal.GetLength() < 1e-9) continue;
-                    normal = normal.Normalize();
-
-                    // Connector direction must be parallel/aligned with face normal
-                    var alignment = Math.Abs(normal.DotProduct(direction));
-                    if (alignment < 0.95) continue;
-                    alignedCount += 1;
-
-                    // Signed distance from face origin to connector origin along direction
-                    var along = face.Origin.Subtract(origin).DotProduct(direction);
-                    if (along < -1.0 / MmPerFoot || along > maxDistance) continue;
-                    inRange += 1;
-
-                    // Distance from connector origin to the face plane
-                    var distToPlane = Math.Abs(along);
-
-                    // Prioritize face closest to connector origin (|along| smallest).
-                    // If multiple faces are equally close, pick the one pointing in the connector direction.
-                    if (distToPlane < bestDist - 1e-5 || (Math.Abs(distToPlane - bestDist) <= 1e-5 && along > bestAlong))
-                    {
-                        best = face;
-                        bestDist = distToPlane;
-                        bestAlong = along;
-                        host = form;
-                    }
-                }
-            }
-
-            diagnosis =
-                $"faces={faces}, noRef={noReference}, aligned={alignedCount}, inRange={inRange}, " +
-                $"bestAlong={Math.Round(bestAlong * MmPerFoot, 2)}mm, bestDist={Math.Round(bestDist * MmPerFoot, 2)}mm";
-            return best;
         }
 
         private static string NormalizeSystemType(string value)
@@ -2591,6 +3158,8 @@ namespace FamilyAgent.Addin
                 case "electrical":
                     return ConnectorElement.CreateElectricalConnector(
                         document, ElectricalSystemType.PowerCircuit, reference);
+                case "cabletray":
+                    return ConnectorElement.CreateCableTrayConnector(document, reference);
                 default:
                     return ConnectorElement.CreateDuctConnector(
                         document, DuctSystemType.SupplyAir, shape, reference);
@@ -2712,72 +3281,123 @@ namespace FamilyAgent.Addin
             catch { }
         }
 
-        private static void ApplyVisibilitySettings(Document document, Element body, ResolvedPart part)
+        private static void ApplyVisibilitySettings(
+            Document document,
+            Element body,
+            ResolvedPart part,
+            List<string> warnings)
         {
-            if (body is GenericForm form)
+            if (!(body is GenericForm form))
+            {
+                warnings.Add($"Visibility for part \"{part.Name}\" was not applied: unsupported form type.");
+                return;
+            }
+
+            try
+            {
+                var isClearance = Regex.IsMatch(
+                    (part.Id ?? "") + " " + (part.Name ?? ""),
+                    @"(clearance|maintenance|access[_\s-]?zone|service[_\s-]?area|pull[_\s-]?space)",
+                    RegexOptions.IgnoreCase);
+
+                var detail = SpecDefaults.DetailLevel(part.Detail, part.Name);
+                var vis = new FamilyElementVisibility(FamilyElementVisibilityType.Model)
+                {
+                    IsShownInCoarse = detail == "coarse" && !isClearance,
+                    IsShownInMedium = detail != "fine" && !isClearance,
+                    IsShownInFine = true,
+                    IsShownInFrontBack = true,
+                    IsShownInLeftRight = true,
+                    IsShownInPlanRCPCut = true,
+                };
+                form.SetVisibility(vis);
+
+                var subcatName = !string.IsNullOrWhiteSpace(part.Subcategory)
+                    ? part.Subcategory.Trim()
+                    : isClearance ? "Clearance" : null;
+                if (!string.IsNullOrWhiteSpace(subcatName))
+                {
+                    var subcat = EnsureSubcategory(document, subcatName, warnings);
+                    if (subcat != null) form.Subcategory = subcat;
+                }
+            }
+            catch (Exception ex)
+            {
+                warnings.Add($"Visibility for part \"{part.Name}\" was not applied: {ex.Message}");
+            }
+        }
+
+        private static Category EnsureSubcategory(
+            Document document,
+            string name,
+            List<string> warnings)
+        {
+            try
+            {
+                var familyCat = document.OwnerFamily?.FamilyCategory;
+                if (familyCat == null || !familyCat.CanAddSubcategory) return null;
+
+                if (familyCat.SubCategories.Contains(name))
+                {
+                    return familyCat.SubCategories.get_Item(name);
+                }
+
+                var subcat = document.Settings.Categories.NewSubcategory(familyCat, name);
+                if (string.Equals(name, "Clearance", StringComparison.OrdinalIgnoreCase))
+                {
+                    subcat.LineColor = new Color(255, 128, 0);
+                    var dashedPattern = LinePatternElement.GetLinePatternElementByName(document, "Hidden")
+                        ?? LinePatternElement.GetLinePatternElementByName(document, "Dashed");
+                    if (dashedPattern != null)
+                    {
+                        subcat.SetLinePatternId(dashedPattern.Id, GraphicsStyleType.Projection);
+                    }
+                }
+                return subcat;
+            }
+            catch (Exception ex)
+            {
+                warnings.Add($"Subcategory \"{name}\" was not created: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static void CreateCableTrayPlanLines(
+            Document document,
+            ResolvedModel model,
+            CoreParameterSet parameters,
+            List<string> warnings)
+        {
+            var segments = CableTrayPlan.Build(model.Connectors, parameters, model.Bounds);
+            for (var index = 0; index < segments.Count; index += 1)
             {
                 try
                 {
-                    var isClearance = Regex.IsMatch(
-                        (part.Id ?? "") + " " + (part.Name ?? ""),
-                        @"(clearance|maintenance|access[_\s-]?zone|service[_\s-]?area|pull[_\s-]?space)",
-                        RegexOptions.IgnoreCase);
+                    var segment = segments[index];
+                    var start = new XYZ(segment.StartX, segment.StartY, 0.0);
+                    var end = new XYZ(segment.EndX, segment.EndY, 0.0);
+                    if (start.DistanceTo(end) < 0.003) continue;
 
-                    // If clearance, assign Clearance subcategory with custom dashed style & coarse hidden
-                    if (isClearance)
+                    var plane = Plane.CreateByNormalAndOrigin(XYZ.BasisZ, start);
+                    var sketchPlane = SketchPlane.Create(document, plane);
+                    var curve = document.FamilyCreate.NewSymbolicCurve(
+                        Line.CreateBound(start, end), sketchPlane);
+
+                    // SymbolicCurve is view-specific 2D geometry: Model visibility throws
+                    // ArgumentException("Invalid visibility type. Parameter name: visibility").
+                    curve?.SetVisibility(new FamilyElementVisibility(FamilyElementVisibilityType.ViewSpecific)
                     {
-                        try
-                        {
-                            var familyCat = document.OwnerFamily?.FamilyCategory;
-                            if (familyCat != null && familyCat.CanAddSubcategory)
-                            {
-                                Category clearanceSubcat = null;
-                                if (familyCat.SubCategories.Contains("Clearance"))
-                                {
-                                    clearanceSubcat = familyCat.SubCategories.get_Item("Clearance");
-                                }
-                                else
-                                {
-                                    clearanceSubcat = document.Settings.Categories.NewSubcategory(familyCat, "Clearance");
-                                    clearanceSubcat.LineColor = new Color(255, 128, 0); // Orange indicator
-                                    var dashedPattern = LinePatternElement.GetLinePatternElementByName(document, "Hidden")
-                                        ?? LinePatternElement.GetLinePatternElementByName(document, "Dashed");
-                                    if (dashedPattern != null)
-                                    {
-                                        clearanceSubcat.SetLinePatternId(dashedPattern.Id, GraphicsStyleType.Projection);
-                                    }
-                                }
-
-                                if (clearanceSubcat != null)
-                                {
-                                    form.Subcategory = clearanceSubcat;
-                                }
-                            }
-                        }
-                        catch { }
-                    }
-
-                    // Small fasteners, bolts, labels or trim are set to Medium/Fine to keep Coarse views clean
-                    // Clearance is also hidden in Coarse views by default for clean 2D documentation
-                    var isSmallDetail = Regex.IsMatch(
-                        part.Name ?? "",
-                        @"(bolt|nut|screw|washer|pin|label|tag|indicator|hole)",
-                        RegexOptions.IgnoreCase);
-
-                    var vis = new FamilyElementVisibility(FamilyElementVisibilityType.Model)
-                    {
-                        IsShownInCoarse = !isSmallDetail && !isClearance,
-                        IsShownInMedium = true,
-                        IsShownInFine = true,
-                        IsShownInFrontBack = true,
-                        IsShownInLeftRight = true,
-                        IsShownInPlanRCPCut = true
-                    };
-                    form.SetVisibility(vis);
+                        IsShownInCoarse = true,
+                        IsShownInMedium = false,
+                        IsShownInFine = false,
+                    });
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Some generic forms may not accept visibility overrides.
+                    var label = index < model.Connectors.Count
+                        ? model.Connectors[index]?.Name ?? model.Connectors[index]?.Id ?? index.ToString()
+                        : index.ToString();
+                    warnings.Add($"Cable tray centerline for \"{label}\" was not created: {ex.Message}");
                 }
             }
         }

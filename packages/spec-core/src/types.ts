@@ -8,13 +8,7 @@ export interface Vec3 {
 
 export type Axis = "x" | "y" | "z";
 
-export type ParameterType =
-  | "Length"
-  | "Angle"
-  | "Number"
-  | "Integer"
-  | "Text"
-  | "YesNo";
+export type ParameterType = "Length" | "Angle" | "Number" | "Integer" | "Text" | "YesNo";
 
 export type ParameterGroup =
   | "Dimensions"
@@ -193,6 +187,11 @@ export interface FamilyPart {
   array?: PartArray;
   /** Pins which face the builder locks to the reference planes, per axis. */
   anchor?: PartAnchor;
+  /**
+   * Id of the sheet-metal macro that generated this part. Such parts are
+   * regenerated on every expansion and must not be hand-edited.
+   */
+  from?: string;
 }
 
 export interface MaterialDef {
@@ -223,6 +222,8 @@ export interface MepConnector {
     | "Hydronic Return"
     | "Domestic Cold Water"
     | "Domestic Hot Water"
+    | "CableTray"
+    | "Cable Tray"
     | "Power - Unbalanced"
     | "Power - Balanced"
     | "Fire Protection Wet"
@@ -231,6 +232,8 @@ export interface MepConnector {
     | "Fire Protection Other";
   shape: "round" | "rectangular";
   direction: "in" | "out" | "bidirectional";
+  /** solid = host on a real face; reference-plane = host on an invisible datum plane. */
+  host?: "solid" | "reference-plane";
   origin: Vec3;
   directionVector?: Vec3;
   width?: Numeric;
@@ -239,14 +242,20 @@ export interface MepConnector {
   flow?: Numeric;
   flowUnit?: "L/s" | "m3/h" | "CFM";
   pressureDrop?: Numeric;
+  /** Id of the macro that generated this connector; regenerated on expansion. */
+  from?: string;
 }
 
 export interface FamilySpec {
   schemaVersion: "1.0";
+  /** Internal schema revision used to migrate legacy saved specs on load. */
+  specVersion?: number;
   name: string;
   typeName?: string;
   category: string;
   template?: string;
+  /** Revit "Part Type" for MEP fittings (Elbow, Tee, Cross, …). */
+  partType?: FamilyPartType;
   units: "mm";
   revitVersion?: string;
   /** Level of detail the family was designed for. */
@@ -254,15 +263,70 @@ export interface FamilySpec {
   description?: string;
   parameters: FamilyParameter[];
   parts: FamilyPart[];
+  /** Compact sheet-metal macros expanded into ordinary parts before analysis. */
+  macros?: SpecMacro[];
   connectors?: MepConnector[];
   materials?: MaterialDef[];
+  /** Family types exported together with the family, one row per size. */
+  types?: FamilyTypeEntry[];
   notes?: string[];
+}
+
+export interface TrayRunStraight {
+  kind: "straight";
+  /** Centreline length between the two miter joints. Number or formula. */
+  length: Numeric;
+}
+
+export interface TrayRunBend {
+  kind: "bend";
+  /** Plan turn in degrees. 45 and 90 are supported. */
+  angle: Numeric;
+  direction: "left" | "right";
+}
+
+export type TrayRunSegment = TrayRunStraight | TrayRunBend;
+
+/**
+ * A folded tray/ladder run. Each straight leg becomes a bottom plate, two mitred
+ * side walls and two top flanges; consecutive legs share the exact miter edge, so
+ * the run closes without gaps or overlaps. All sizes stay formulas.
+ */
+export interface TrayRunMacro {
+  kind: "trayRun";
+  /** Stable id prefix for generated parts, e.g. "run-main". */
+  id?: string;
+  material?: string;
+  width: Numeric;
+  height: Numeric;
+  thickness: Numeric;
+  /** Width of the folded top flange/lip; 0 disables it. */
+  flange?: Numeric;
+  lid?: boolean;
+  /** Adds one rectangular connector at each free end. Defaults to true. */
+  connectors?: boolean;
+  start?: { x: Numeric; y: Numeric; z: Numeric };
+  segments: TrayRunSegment[];
+}
+
+export type SpecMacro = TrayRunMacro;
+
+/** One row of the Types tab: a family type and the driver values it sets. */
+export interface FamilyTypeEntry {
+  name: string;
+  /** Parameter name -> value in the spec unit (mm for Length). */
+  values: Record<string, number>;
+  /** True while the name is generated from the values and follows them. */
+  autoName?: boolean;
 }
 
 export interface Issue {
   severity: "error" | "warning" | "info";
   path: string;
   message: string;
+  /** Machine-readable message + params added by the server for client-side translation. */
+  code?: string;
+  params?: Record<string, unknown>;
 }
 
 export const PARAMETER_TYPES: ParameterType[] = [
@@ -293,6 +357,21 @@ export const PARAMETER_GROUPS: ParameterGroup[] = [
   "Other",
 ];
 
+/** Revit family part type, written to FAMILY_CONTENT_PART_TYPE for fittings. */
+export type FamilyPartType = "Elbow" | "Tee" | "Cross" | "Transition" | "Union" | "Other";
+
+export const PART_TYPES: FamilyPartType[] = [
+  "Elbow",
+  "Tee",
+  "Cross",
+  "Transition",
+  "Union",
+  "Other",
+];
+
+/** Categories whose families expose a Part Type in Revit. */
+export const FITTING_CATEGORIES = ["Duct Fitting", "Pipe Fitting", "Cable Tray Fitting"];
+
 /** Revit category name -> metric family template used by the add-in. */
 export const CATEGORY_TEMPLATES: Record<string, string> = {
   "Mechanical Equipment": "Metric Mechanical Equipment.rft",
@@ -302,6 +381,7 @@ export const CATEGORY_TEMPLATES: Record<string, string> = {
   "Duct Tee": "Metric Duct Tee.rft",
   "Duct Cross": "Metric Duct Cross.rft",
   "Pipe Fitting": "Metric Generic Model.rft",
+  "Cable Tray Fitting": "Metric Generic Model.rft",
   "Generic Model": "Metric Generic Model.rft",
   "Plumbing Fixture": "Metric Plumbing Fixture.rft",
   "Electrical Equipment": "Metric Electrical Equipment.rft",
@@ -321,6 +401,38 @@ export const CATEGORY_TEMPLATES: Record<string, string> = {
 };
 
 export const CATEGORIES = Object.keys(CATEGORY_TEMPLATES);
+
+/**
+ * Revit category name -> BuiltInCategory enum name. Revit 2024 has no cable-tray
+ * template, so the family is built from a generic template and moved to this
+ * category afterwards; the same table is mirrored in FamilyAgent.Core/CategoryCatalog.cs.
+ */
+export const CATEGORY_BUILTIN: Record<string, string> = {
+  "Mechanical Equipment": "OST_MechanicalEquipment",
+  "Duct Fitting": "OST_DuctFitting",
+  "Duct Elbow": "OST_DuctFitting",
+  "Duct Transition": "OST_DuctFitting",
+  "Duct Tee": "OST_DuctFitting",
+  "Duct Cross": "OST_DuctFitting",
+  "Pipe Fitting": "OST_PipeFitting",
+  "Cable Tray Fitting": "OST_CableTrayFitting",
+  "Generic Model": "OST_GenericModel",
+  "Plumbing Fixture": "OST_PlumbingFixtures",
+  "Electrical Equipment": "OST_ElectricalEquipment",
+  "Lighting Fixture": "OST_LightingFixtures",
+  "Specialty Equipment": "OST_SpecialtyEquipment",
+  Furniture: "OST_Furniture",
+  Casework: "OST_Casework",
+  Door: "OST_Doors",
+  Window: "OST_Windows",
+  "Structural Framing": "OST_StructuralFraming",
+  "Structural Column": "OST_StructuralColumns",
+  "Structural Foundation": "OST_StructuralFoundation",
+  Site: "OST_Site",
+  Planting: "OST_Planting",
+  Entourage: "OST_Entourage",
+  "Data Device": "OST_DataDevice",
+};
 
 export const LIMITS = {
   maxParameters: 200,

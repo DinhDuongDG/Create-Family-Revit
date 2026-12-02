@@ -37,6 +37,21 @@ namespace FamilyAgent.SelfTest
                 throw new Exception($"{message}: expected {expected}, got {actual}");
         }
 
+        private static string FindSelfTestFixture(string fileName)
+        {
+            var directory = new DirectoryInfo(AppContext.BaseDirectory);
+            while (directory != null)
+            {
+                var direct = Path.Combine(directory.FullName, "Fixtures", fileName);
+                if (File.Exists(direct)) return direct;
+                var fromRoot = Path.Combine(
+                    directory.FullName, "revit-addin", "FamilyAgent.SelfTest", "Fixtures", fileName);
+                if (File.Exists(fromRoot)) return fromRoot;
+                directory = directory.Parent;
+            }
+            throw new FileNotFoundException($"Could not find SelfTest fixture Fixtures/{fileName}");
+        }
+
         private static string FindExamplesDir()
         {
             var directory = new DirectoryInfo(AppContext.BaseDirectory);
@@ -402,6 +417,87 @@ namespace FamilyAgent.SelfTest
                     Expect(
                         model.Bounds.Size.X > 0 && model.Bounds.Size.Y > 0 && model.Bounds.Size.Z > 0,
                         $"{name} has empty bounds");
+                }
+            });
+
+            Check("cable tray and pipe fittings map to their BuiltInCategory", () =>
+            {
+                Expect(
+                    CategoryCatalog.BuiltInCategoryName("Cable Tray Fitting") == "OST_CableTrayFitting",
+                    "Cable Tray Fitting should map to OST_CableTrayFitting");
+                Expect(
+                    CategoryCatalog.BuiltInCategoryName("cable tray fitting") == "OST_CableTrayFitting",
+                    "the mapping is case-insensitive");
+                Expect(
+                    CategoryCatalog.BuiltInCategoryName("Pipe Fitting") == "OST_PipeFitting",
+                    "Pipe Fitting should map to OST_PipeFitting");
+                Expect(
+                    CategoryCatalog.BuiltInCategoryName("Unknown Category") == null,
+                    "unknown categories must not be mapped");
+            });
+
+            Check("fitting categories expose a part type", () =>
+            {
+                Expect(CategoryCatalog.IsFittingCategory("Cable Tray Fitting"), "cable tray is a fitting");
+                Expect(CategoryCatalog.IsFittingCategory("Duct Fitting"), "duct is a fitting");
+                Expect(!CategoryCatalog.IsFittingCategory("Electrical Equipment"), "equipment is not a fitting");
+                Expect(CategoryCatalog.PartTypeName("tee") == "Tee", "part type is normalized");
+                Expect(CategoryCatalog.PartTypeName("Banana") == null, "an unknown part type is rejected");
+            });
+
+            Check("a cable tray fitting spec keeps category and part type", () =>
+            {
+                var spec = SpecLoader.Load(
+                    "{\"schemaVersion\":\"1.0\",\"name\":\"Cable Tray Tee\",\"category\":\"Cable Tray Fitting\"," +
+                    "\"partType\":\"Tee\",\"units\":\"mm\",\"parameters\":[],\"parts\":[{\"id\":\"body\"," +
+                    "\"name\":\"Body\",\"solid\":{\"kind\":\"box\",\"origin\":{\"x\":0,\"y\":0,\"z\":0}," +
+                    "\"size\":{\"x\":600,\"y\":300,\"z\":100}}}]}");
+
+                Expect(spec.Category == "Cable Tray Fitting", "category survives loading");
+                Expect(spec.PartType == "Tee", "partType survives loading");
+                Expect(
+                    CategoryCatalog.BuiltInCategoryName(spec.Category) == "OST_CableTrayFitting",
+                    "category maps to the Revit category");
+            });
+
+            Check("blind cut policy matches the spec-core rule", () =>
+            {
+                // A 94 mm prism with a blind cut uses the boolean path (no skip).
+                var thickRemaining = PrismCutPolicy.RemainingForBlindCut(0, 94, 0, 10);
+                Expect(!PrismCutPolicy.IsTooThinForBoolean(94, thickRemaining), "94 mm prism must not skip");
+                Expect(thickRemaining > 80, "most of the 94 mm block remains");
+
+                // A 2 mm sheet with 1.5 mm cut leaves 0.5 mm: too fragile for a boolean.
+                var thinRemaining = PrismCutPolicy.RemainingForBlindCut(0, 2, 0, 1.5);
+                Expect(thickRemaining > 80 && thinRemaining < 0.8, "0.5 mm remains under the cut");
+                Expect(PrismCutPolicy.IsTooThinForBoolean(2, thinRemaining), "2 mm sheet must keep native");
+
+                // A through cut leaves nothing to protect.
+                Expect(
+                    double.IsPositiveInfinity(PrismCutPolicy.RemainingForBlindCut(0, 2, -1, 3)),
+                    "a through cut reports infinite remaining material");
+            });
+
+            Check("cable tray cross builds 4 plan centerline segments without warnings", () =>
+            {
+                var crossPath = FindSelfTestFixture("cable-tray-cross-400x100.json");
+                var spec = SpecLoader.Load(File.ReadAllText(crossPath));
+                var parameters = ParameterResolver.Resolve(spec);
+                Expect(parameters.Errors.Count == 0, $"parameter errors: {string.Join("; ", parameters.Errors)}");
+
+                var model = GeometryResolver.Resolve(spec, parameters);
+                Expect(model.Warnings.Count == 0, $"geometry warnings: {string.Join("; ", model.Warnings)}");
+                Expect(model.Category == "Cable Tray Fitting", "category preserved");
+                Expect(model.Connectors.Count == 4, "4 connectors preserved");
+
+                var segments = CableTrayPlan.Build(model.Connectors, parameters, model.Bounds);
+                Expect(segments.Count == 4, "expected 4 centerline segments for 4-way cross");
+                foreach (var seg in segments)
+                {
+                    var len = Math.Sqrt(
+                        (seg.EndX - seg.StartX) * (seg.EndX - seg.StartX) +
+                        (seg.EndY - seg.StartY) * (seg.EndY - seg.StartY));
+                    Expect(len > 0.5, $"expected non-zero segment length (> 0.5 ft), got {len:F3}");
                 }
             });
 

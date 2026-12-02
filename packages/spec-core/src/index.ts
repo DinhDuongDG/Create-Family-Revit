@@ -1,4 +1,7 @@
 export * from "./types.js";
+export * from "./limits.js";
+export * from "./migrate.js";
+export * from "./macros.js";
 export * from "./expr.js";
 export * from "./parameters.js";
 export * from "./dependencies.js";
@@ -9,3 +12,4 @@ export * from "./parity.js";
 export * from "./topology.js";
 export * from "./validate.js";
 export * from "./analyze.js";
+export * from "./contracts.js";

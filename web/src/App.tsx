@@ -1,1171 +1,179 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import {
-  analyzeSpec,
-  paramKey,
-  validateSpec,
-  type FamilyParameter,
-  type FamilySpec,
-  type Issue,
-  type ParameterType,
-} from "@family/spec-core";
-import fcuExampleRaw from "../../spec/examples/fcu-080.json";
-import pumpExampleRaw from "../../spec/examples/pump-dn80.json";
-import ystrainerExampleRaw from "../../spec/examples/ystrainer-dn80.json";
-import ystrainerTubeExampleRaw from "../../spec/examples/ystrainer-tube.json";
-import { ChatPanel, type ChatEntry } from "./components/ChatPanel";
+import { useRef, useState, type CSSProperties } from "react";
+import { ChatPanel } from "./components/ChatPanel";
 import { ParameterPanel } from "./components/ParameterPanel";
+import {
+  EmptyParametersPane,
+  LibraryModal,
+  MobileTabs,
+  PanelResizer,
+  ParamsFab,
+  ThumbnailRenderHost,
+  ToastBanner,
+} from "./components/StudioChrome";
 import { TopBar } from "./components/TopBar";
 import { Viewer } from "./components/Viewer";
-import {
-  buildFamily,
-  downloadPortablePackage,
-  fetchHealth,
-  pingServer,
-  streamDesign,
-  uploadDocument,
-  fetchSavedModels,
-  fetchSavedModelDetail,
-  fetchModelHistory,
-  fetchModelRevision,
-  saveModel,
-  deleteSavedModel,
-  type Health,
-  type Lod,
-  type UploadedDocument,
-  type SavedModelMeta,
-  type SavedModelRevision,
-} from "./lib/api";
-import { formatDuration, type Units } from "./lib/format";
-
-function newId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-interface StageState {
-  stage: string;
-  message: string;
-  issues?: Issue[];
-}
-
-interface ToastState {
-  text: string;
-  sub?: string;
-  tone: "ok" | "warn" | "error";
-}
-
-const DEFAULT_LEFT_WIDTH = 322;
-const DEFAULT_RIGHT_WIDTH = 342;
-const MIN_LEFT_WIDTH = 240;
-const MAX_LEFT_WIDTH = 560;
-const MIN_RIGHT_WIDTH = 270;
-const MAX_RIGHT_WIDTH = 620;
-const MIN_VIEWER_WIDTH = 420;
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function readStoredWidth(key: string, fallback: number): number {
-  try {
-    const stored = Number(window.localStorage.getItem(key));
-    return Number.isFinite(stored) && stored > 0 ? stored : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-function storeWidth(key: string, value: number): void {
-  try {
-    window.localStorage.setItem(key, String(Math.round(value)));
-  } catch {
-    /* private mode, ignore */
-  }
-}
-
-const LOD_LEVELS: Lod[] = [200, 300, 350, 400];
-
-function readStoredLod(): Lod {
-  try {
-    const stored = Number(window.localStorage.getItem("fa.lod"));
-    return LOD_LEVELS.includes(stored as Lod) ? (stored as Lod) : 300;
-  } catch {
-    return 300;
-  }
-}
-
-function readStoredModel(): string {
-  try {
-    return window.localStorage.getItem("fa.model") ?? "";
-  } catch {
-    return "";
-  }
-}
+import { StudioProvider, useStudio } from "./hooks/StudioContext";
+import { useDesignChat } from "./hooks/useDesignChat";
+import { useLibrary } from "./hooks/useLibrary";
+import { useModelState } from "./hooks/useModelState";
+import { usePanelLayout } from "./hooks/usePanelLayout";
+import { useServerConnection } from "./hooks/useServerConnection";
+import { useTheme } from "./hooks/useTheme";
+import { useToast } from "./hooks/useToast";
+import { useI18n } from "./lib/i18n";
 
 export function App() {
-  const [spec, setSpec] = useState<FamilySpec | null>(null);
-  const [entries, setEntries] = useState<ChatEntry[]>([
-    {
-      id: "seed",
-      role: "agent",
-      text: "Xin chào! Hãy mô tả thiết bị bạn cần dựng hoặc kéo thả tài liệu/bản vẽ (PDF, ảnh) vào đây để tôi bắt đầu thiết kế từ đầu.",
-    },
-  ]);
-  const [stage, setStage] = useState<StageState | null>(null);
-  const [running, setRunning] = useState(false);
-  const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
-  const [now, setNow] = useState(() => Date.now());
-  const [building, setBuilding] = useState(false);
-  const [exportingPortable, setExportingPortable] = useState(false);
-  const [native, setNative] = useState(false);
-  const [units, setUnits] = useState<Units>("mm");
-  const [revitVersion, setRevitVersion] = useState("2024");
-  const [lod, setLod] = useState<Lod>(readStoredLod);
-  const [model, setModel] = useState<string>(readStoredModel);
-  const [attachments, setAttachments] = useState<UploadedDocument[]>([]);
-  const [uploading, setUploading] = useState(false);
+  return (
+    <StudioProvider>
+      <StudioWorkspace />
+    </StudioProvider>
+  );
+}
+
+function StudioWorkspace() {
+  const { t, language } = useI18n();
+  const { state } = useStudio();
   const [showGrid, setShowGrid] = useState(true);
   const [showPlanes, setShowPlanes] = useState(false);
   const [showConnectors, setShowConnectors] = useState(false);
   const [showHandles, setShowHandles] = useState(false);
-  const [selectedPartId, setSelectedPartId] = useState<string | null>(null);
-  const [highlightPartIds, setHighlightPartIds] = useState<string[]>([]);
-  const [focusPartId, setFocusPartId] = useState<string | null>(null);
-  const [hiddenPartIds, setHiddenPartIds] = useState<string[]>([]);
-  const [transparentPartIds, setTransparentPartIds] = useState<string[]>([]);
-  const [health, setHealth] = useState<Health | null>(null);
-  const [_serverOnline, setServerOnline] = useState<boolean | null>(null); void _serverOnline;
-  const [_agentReady, setAgentReady] = useState<boolean | null>(null); void _agentReady;
-  const [lastBeatAt, setLastBeatAt] = useState<number | null>(null); void lastBeatAt;
-  const [toast, setToast] = useState<ToastState | null>(null);
-  const [currentModelId, setCurrentModelId] = useState<string | null>(null);
-  const [libraryOpen, setLibraryOpen] = useState(false);
-  const [savedList, setSavedList] = useState<SavedModelMeta[]>([]);
-  const [historyModelId, setHistoryModelId] = useState<string | null>(null);
-  const [revisions, setRevisions] = useState<SavedModelRevision[]>([]);
-  const [revisionsLoading, setRevisionsLoading] = useState(false);
-  const abortRef = useRef<AbortController | null>(null);
-
-  // Undo/redo stack for spec edits (parameter typing, handles, agent rewrites).
-  const specRef = useRef<FamilySpec | null>(null);
-  specRef.current = spec;
-  const pastRef = useRef<FamilySpec[]>([]);
-  const futureRef = useRef<FamilySpec[]>([]);
-  const lastRecordRef = useRef(0);
-  const [historyVersion, setHistoryVersion] = useState(0);
-  const canUndo = pastRef.current.length > 0;
-  const canRedo = futureRef.current.length > 0;
-  void historyVersion;
-  const [leftWidth, setLeftWidth] = useState(() => readStoredWidth("fa.leftWidth", DEFAULT_LEFT_WIDTH));
-  const [rightWidth, setRightWidth] = useState(() =>
-    readStoredWidth("fa.rightWidth", DEFAULT_RIGHT_WIDTH),
-  );
-
-  useEffect(() => {
-    storeWidth("fa.leftWidth", leftWidth);
-  }, [leftWidth]);
-
-  useEffect(() => {
-    storeWidth("fa.rightWidth", rightWidth);
-  }, [rightWidth]);
-
-  const beginResize = (
-    side: "left" | "right",
-    event: { clientX: number; button: number; preventDefault: () => void },
-  ) => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-
-    const startX = event.clientX;
-    const startLeft = leftWidth;
-    const startRight = rightWidth;
-
-    const onMove = (moveEvent: PointerEvent) => {
-      const delta = moveEvent.clientX - startX;
-
-      if (side === "left") {
-        const available = window.innerWidth - startRight - MIN_VIEWER_WIDTH - 12;
-        setLeftWidth(clamp(startLeft + delta, MIN_LEFT_WIDTH, Math.min(MAX_LEFT_WIDTH, available)));
-      } else {
-        const available = window.innerWidth - startLeft - MIN_VIEWER_WIDTH - 12;
-        setRightWidth(
-          clamp(startRight - delta, MIN_RIGHT_WIDTH, Math.min(MAX_RIGHT_WIDTH, available)),
-        );
-      }
-    };
-
-    const onUp = () => {
-      document.removeEventListener("pointermove", onMove);
-      document.removeEventListener("pointerup", onUp);
-      document.body.classList.remove("resizing");
-    };
-
-    document.body.classList.add("resizing");
-    document.addEventListener("pointermove", onMove);
-    document.addEventListener("pointerup", onUp);
-  };
-
-  const nudgeWidth = (side: "left" | "right", key: "ArrowLeft" | "ArrowRight") => {
-    const step = key === "ArrowRight" ? 16 : -16;
-    if (side === "left") {
-      setLeftWidth((width) => clamp(width + step, MIN_LEFT_WIDTH, MAX_LEFT_WIDTH));
-    } else {
-      setRightWidth((width) => clamp(width - step, MIN_RIGHT_WIDTH, MAX_RIGHT_WIDTH));
-    }
-  };
-
-  const analysis = useMemo(() => (spec ? analyzeSpec(spec) : null), [spec]);
-
-  useEffect(() => {
-    setHighlightPartIds([]);
-  }, [spec]);
-
-  // Parts that the layout checks flagged (paths look like logic.drain-pan.<partId>).
-  const issuePartIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const issue of analysis?.issues ?? []) {
-      if (!issue.path.startsWith("logic.")) continue;
-      const partId = issue.path.split(".").pop();
-      if (partId) ids.add(partId);
-    }
-    return [...ids];
-  }, [analysis]);
-
-  // Typing in a parameter field re-solves the geometry; defer it so the input stays smooth.
-  const deferredModel = useDeferredValue(analysis?.model ?? null);
-  const deferredParameters = useDeferredValue(spec?.parameters);
-
-  useEffect(() => {
-    let alive = true;
-
-    // Heavy endpoint: only once, for the model list.
-    void fetchHealth().then((result) => {
-      if (!alive || !result) return;
-      setHealth(result);
-      // Keep the user's remembered choice; only auto-pick when nothing is selected
-      // or the stored model no longer exists on this machine.
-      const available = result.models ?? [];
-      setModel((current) => {
-        if (current && available.some((entry) => entry.id === current)) return current;
-        if (result.agent?.model && available.some((entry) => entry.id === result.agent.model)) {
-          return result.agent.model;
-        }
-        return available[0]?.id ?? "";
-      });
-    });
-
-    const probe = async () => {
-      const ping = await pingServer();
-      if (!alive) return;
-      setServerOnline(Boolean(ping?.ok));
-      if (ping) setAgentReady(Boolean(ping.agent?.ready));
-    };
-
-    void probe();
-    const timer = window.setInterval(probe, 5000);
-    const onFocus = () => void probe();
-    window.addEventListener("focus", onFocus);
-
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", onFocus);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [running]);
-
-  const elapsed = runStartedAt ? Math.max(0, Math.floor((now - runStartedAt) / 1000)) : 0;
-  const elapsedLabel = running && runStartedAt ? `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}` : null;
-
-  // beatAge removed
-  // beatLabel removed
-
-  // unused
-
-  useEffect(() => {
-    if (!toast) return;
-    const timer = setTimeout(() => setToast(null), 9000);
-    return () => clearTimeout(timer);
-  }, [toast]);
-
-  const pushEntry = (entry: Omit<ChatEntry, "id">) => {
-    setEntries((current) => [...current, { ...entry, id: newId() }]);
-  };
-
-  /**
-   * Single entry point for spec changes so undo/redo sees every edit.
-   * Rapid changes (typing in a parameter) coalesce into one history step.
-   */
-  const applySpec = (
-    next: FamilySpec | null,
-    options: { record?: boolean; reset?: boolean } = {},
-  ) => {
-    const { record = true, reset = false } = options;
-    const current = specRef.current;
-
-    if (reset) {
-      pastRef.current = [];
-      futureRef.current = [];
-      lastRecordRef.current = 0;
-    } else if (record && current && next && current !== next) {
-      const now = Date.now();
-      if (now - lastRecordRef.current > 400 || pastRef.current.length === 0) {
-        pastRef.current.push(current);
-        if (pastRef.current.length > 60) pastRef.current.shift();
-      }
-      lastRecordRef.current = now;
-      futureRef.current = [];
-    }
-
-    setSpec(next);
-    setHistoryVersion((version) => version + 1);
-  };
-
-  const undoSpec = () => {
-    const previous = pastRef.current.pop();
-    const current = specRef.current;
-    if (!previous) return;
-    if (current) futureRef.current.push(current);
-    lastRecordRef.current = 0;
-    setSpec(previous);
-    setNative(false);
-    setHistoryVersion((version) => version + 1);
-  };
-
-  const redoSpec = () => {
-    const next = futureRef.current.pop();
-    const current = specRef.current;
-    if (!next) return;
-    if (current) pastRef.current.push(current);
-    lastRecordRef.current = 0;
-    setSpec(next);
-    setNative(false);
-    setHistoryVersion((version) => version + 1);
-  };
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const typing =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
-      if (typing || !(event.ctrlKey || event.metaKey)) return;
-
-      const key = event.key.toLowerCase();
-      if (key === "z" && !event.shiftKey) {
-        event.preventDefault();
-        undoSpec();
-      } else if ((key === "z" && event.shiftKey) || key === "y") {
-        event.preventDefault();
-        redoSpec();
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-    // Handlers only touch refs and stable setters.
-     
-  }, []);
-
-  const handleAttach = async (files: File[]) => {
-    setUploading(true);
-    try {
-      const uploaded: UploadedDocument[] = [];
-      for (const file of files) {
-        const document = await uploadDocument(file);
-        uploaded.push(document);
-      }
-      setAttachments((current) => [...current, ...uploaded]);
-    } catch (error) {
-      pushEntry({
-        role: "agent",
-        text: `Could not attach file: ${error instanceof Error ? error.message : String(error)}`,
-        tone: "error",
-      });
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  const handleRemoveAttachment = (index: number) => {
-    setAttachments((current) => current.filter((_, idx) => idx !== index));
-  };
-
-  const handleModel = (value: string) => {
-    setModel(value);
-    try {
-      window.localStorage.setItem("fa.model", value);
-    } catch {
-      /* private mode, ignore */
-    }
-  };
-
-  const handleLod = (value: Lod) => {
-    setLod(value);
-    try {
-      window.localStorage.setItem("fa.lod", String(value));
-    } catch {
-      /* private mode, ignore */
-    }
-
-    if (spec) {
-      setToast({
-        text: `Đã chọn LOD ${value}`,
-        sub: "Yêu cầu chỉnh sửa tiếp theo sẽ dựng lại mô hình ở mức chi tiết này.",
-        tone: "ok",
-      });
-    }
-  };
-
-  const handleSend = async (text: string) => {
-    if (running || uploading) return;
-    const hadSpec = Boolean(spec);
-    const docs = attachments;
-    pushEntry({ role: "user", text, attachments: docs.length > 0 ? docs : undefined });
-    setRunning(true);
-    setRunStartedAt(Date.now());
-    setNow(Date.now());
-    setStage({ stage: "thinking", message: docs.length > 0 ? "Reading attached documents" : "Reading the brief" });
-
-    let failed = false;
-    let stalled = false;
-    let receivedSpec = false;
-    let lastBeat = Date.now();
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-    setLastBeatAt(Date.now());
-
-    // A restarted server (npm run dev reloads on every file change) leaves the SSE
-    // connection open with no data. Abort instead of waiting forever. Keep this above
-    // the server's AGENT_TIMEOUT (10 min by default) so a slow model is not cut off.
-    const watchdog = window.setInterval(() => {
-      if (Date.now() - lastBeat > 900000 && !controller.signal.aborted) {
-        stalled = true;
-        controller.abort();
-      }
-    }, 5000);
-
-    try {
-      await streamDesign(
-        {
-          prompt: text,
-          spec,
-          lod,
-          model: model || undefined,
-          customApiConfig: model === 'custom:api' ? (() => { try { const raw = localStorage.getItem('custom_api_config'); return raw ? JSON.parse(raw) : undefined; } catch { return undefined; } })() : undefined,
-          attachments: docs.length > 0 ? docs.map((d) => ({ path: d.path, name: d.name })) : undefined,
-        },
-        (event) => {
-          if (event.type === "stage") {
-            setStage({ stage: event.stage, message: event.message, issues: event.issues });
-            return;
-          }
-
-          if (event.type === "error") {
-            failed = true;
-            setStage(null);
-            pushEntry({ role: "agent", text: event.message, tone: "error" });
-            return;
-          }
-
-          const { stats } = event;
-          receivedSpec = true;
-          applySpec(event.spec);
-          setNative(false);
-          const dims = stats.bounds ? `${stats.bounds.x} × ${stats.bounds.y} × ${stats.bounds.z} mm` : "";
-          const fast = stats.fastEdit;
-          const fastUnit = fast?.type === "Length" ? " mm" : fast?.type === "Angle" ? "°" : "";
-          const fastLine = fast
-            ? `\n⚡ Local edit: ${fast.name} → ${fast.value}${fastUnit} · ${1 + (fast.affectedParameters?.length ?? 0)} parameter, ${fast.affectedParts?.length ?? 0} part · 0 token`
-            : "";
-
-          pushEntry({
-            role: "agent",
-            text: `${hadSpec ? "Đã cập nhật" : "Đã tạo"} ${event.spec.name}.\n${stats.parts} chi tiết · ${stats.parameters} tham số${stats.lod ? ` · LOD ${stats.lod}` : ""}${dims ? ` · ${dims}` : ""}${fastLine}`,
-            notes: event.spec.notes,
-            meta: fast
-              ? `⚡ local · ${formatDuration(stats.elapsedMs)}`
-              : stats.cached
-                ? "⚡ cached · 0 token"
-                : `${formatDuration(stats.elapsedMs)}${stats.attempts > 1 ? ` · ${stats.attempts} lượt` : ""}${stats.usage?.total_tokens ? ` · ${Math.round(stats.usage.total_tokens / 1000)}k tokens` : ""}`,
-            issues: [...event.errors, ...event.issues.filter((issue) => issue.severity === "warning")].slice(0, 12),
-          });
-        },
-        controller.signal,
-        () => {
-          lastBeat = Date.now();
-          setLastBeatAt(lastBeat);
-        },
-      );
-
-      if (!receivedSpec && !stalled) {
-        failed = true;
-        pushEntry({
-          role: "agent",
-          text: "Server đóng kết nối mà chưa trả về spec — có thể API vừa restart. Bấm gửi lại yêu cầu.",
-          tone: "error",
-        });
-      }
-    } catch (error) {
-      if (stalled) {
-        failed = true;
-        pushEntry({
-          role: "agent",
-          text:
-            "Không nhận được phản hồi từ server quá 15 phút nên đã dừng.\n" +
-            "Thường là do API vừa restart (`npm run dev` reload khi có file thay đổi) — kiểm tra pill trạng thái rồi gửi lại.",
-          tone: "error",
-        });
-      } else if (error instanceof Error && error.name === "AbortError") {
-        pushEntry({ role: "agent", text: "Stopped." });
-      } else {
-        const message = error instanceof Error ? error.message : String(error);
-        pushEntry({ role: "agent", text: message, tone: "error" });
-        // Find out right away whether the API itself is down.
-        void pingServer().then((ping) => setServerOnline(Boolean(ping?.ok)));
-      }
-    } finally {
-      window.clearInterval(watchdog);
-      abortRef.current = null;
-      setRunning(false);
-      setRunStartedAt(null);
-      setAttachments([]);
-      if (!failed) setStage(null);
-    }
-  };
-
-  const handleStop = () => {
-    abortRef.current?.abort();
-  };
-
-  const handleToggleHidePart = (partId: string) => {
-    setHiddenPartIds((current) =>
-      current.includes(partId) ? current.filter((id) => id !== partId) : [...current, partId],
-    );
-  };
-
-  const handleUnhideAll = () => {
-    setHiddenPartIds([]);
-  };
-
-  const handleIsolatePart = (partId: string) => {
-    const all = analysis?.model.parts.map((part) => part.id) ?? [];
-    setHiddenPartIds(all.filter((id) => id !== partId));
-    setSelectedPartId(partId);
-  };
-
-  const handleFocusPart = (partId: string) => {
-    setSelectedPartId(partId);
-    setFocusPartId(partId);
-  };
-
-  const handleToggleTransparentPart = (partId: string) => {
-    setTransparentPartIds((current) =>
-      current.includes(partId) ? current.filter((id) => id !== partId) : [...current, partId],
-    );
-  };
-
-  const handleResetTransparent = () => {
-    setTransparentPartIds([]);
-  };
-
-  const handleUpdateParameter = (name: string, value: number | string) => {
-    const current = specRef.current;
-    if (!current) return;
-    applySpec({
-      ...current,
-      parameters: current.parameters.map((param) =>
-        param.name === name ? { ...param, value, formula: undefined } : param,
-      ),
-    });
-    setNative(false);
-  };
-
-  const handleAddParameter = (draft: { name: string; type: ParameterType; value: number | string }) => {
-    const current = specRef.current;
-    if (!current) return;
-
-    const taken = new Set(current.parameters.map((param) => paramKey(param.name)));
-    let name = draft.name;
-    let suffix = 2;
-    while (taken.has(paramKey(name))) {
-      name = `${draft.name} ${suffix}`;
-      suffix += 1;
-    }
-    const parameter: FamilyParameter = {
-      name,
-      type: draft.type,
-      group: draft.type === "Length" || draft.type === "Angle" ? "Dimensions" : "Data",
-      value: draft.value,
-    };
-    applySpec({ ...current, parameters: [...current.parameters, parameter] });
-    setNative(false);
-  };
-
-  const handleExportPortable = async () => {
-    if (!spec || !analysis?.ok || exportingPortable) return;
-    setExportingPortable(true);
-    setToast({
-      text: "Đang tạo gói 1-Click RFA Portable...",
-      sub: "Đang đóng gói file spec, runner và kịch bản tự động dựng Native Family cho Revit...",
-      tone: "ok",
-    });
-
-    try {
-      await downloadPortablePackage({ ...spec, revitVersion });
-      setToast({
-        text: "Tải gói 1-Click RFA thành công!",
-        sub: "Giải nén file zip và click đúp '1-Click-Build.bat' trên máy có Revit để sinh file .rfa.",
-        tone: "ok",
-      });
-    } catch (err: any) {
-      setToast({
-        text: "Không thể tạo gói Portable",
-        sub: err?.message || String(err),
-        tone: "error",
-      });
-    } finally {
-      setExportingPortable(false);
-    }
-  };
-
-  const handleBuild = async () => {
-    if (!spec || !analysis?.ok || building) return;
-    setBuilding(true);
-    setToast({
-      text: "Đang build family trong Revit…",
-      sub: "Nếu Revit chưa mở, hệ thống sẽ tự khởi động (khoảng 1 phút). File .rfa sẽ tự tải về khi xong.",
-      tone: "ok",
-    });
-    try {
-      const result = await buildFamily({ ...spec, revitVersion });
-      if (result.ok && result.path) {
-        setNative(true);
-
-        const driving = result.stats?.driving ?? [];
-        const unlabelled = result.stats?.unlabelled ?? [];
-        const inert = result.stats?.inert ?? [];
-        const failedParts = result.stats?.failedParts ?? [];
-        const missingForms = result.stats?.missingForms ?? 0;
-        const qa = result.qa;
-        const notes = [
-          ...(result.warnings ?? []),
-          ...(missingForms > 0
-            ? [`Thiếu ${missingForms} part/copy khi build — xem danh sách bên dưới.`]
-            : []),
-          ...failedParts.slice(0, 5).map((item) => `Part không dựng được: ${item}`),
-          ...(qa?.rebuildRequired
-            ? ["Build QA: có part cần Rebuild from spec khi đổi tham số (FreeFormElement hoặc ràng buộc chưa compile)."]
-            : []),
-          ...unlabelled.map((item) => `Chưa dẫn động: ${item}`),
-          ...inert.map((name) => `Có nhãn nhưng chưa kéo được hình: ${name}`),
-        ].slice(0, 14);
-
-        pushEntry({
-          role: "agent",
-          text:
-            `Đã xuất ${spec.name}.rfa (Revit ${result.revitVersion ?? revitVersion}).\n` +
-            `${driving.length} tham số dẫn động · ${result.stats?.locks ?? 0} ràng buộc hình học` +
-            `${result.stats?.refPlanes ? ` · ${result.stats.refPlanes} reference plane` : ""}` +
-            `${result.stats?.joins ? ` · ${result.stats.joins} join` : ""}` +
-            `${result.stats?.totalForms !== undefined ? ` · ${result.stats.totalForms} form` : ""}` +
-            `${qa ? ` · QA ${qa.ok ? "pass" : `${qa.warnings.length} cảnh báo`}` : ""}`,
-          notes: notes.length > 0 ? notes : undefined,
-          meta: result.path,
-          tone: driving.length === 0 || missingForms > 0 ? "error" : undefined,
-        });
-
-        setToast({
-          text:
-            missingForms > 0
-              ? `Build xong nhưng thiếu ${missingForms} part/copy`
-              : qa?.rebuildRequired
-                ? "Build xong — cần Rebuild from spec khi đổi tham số"
-                : "Revit family built successfully!",
-          sub:
-            missingForms > 0
-              ? "Xem notes hoặc Documents\\FamilyAgent\\logs\\autosync.log để biết part nào lỗi."
-              : driving.length === 0
-                ? "Cảnh báo: chưa có tham số nào được gắn nhãn dimension — đổi thông số sẽ không đổi hình."
-                : `${driving.length} tham số dẫn động hình học · ${result.path}`,
-          tone: driving.length === 0 || missingForms > 0 ? "error" : qa?.rebuildRequired ? "warn" : "ok",
-        });
-        // Automatically trigger download of the .rfa file
-        const link = document.createElement("a");
-        link.href = `/api/download-rfa?path=${encodeURIComponent(result.path)}`;
-        link.download = `${spec.name || "Family"}.rfa`;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      } else if (result.mode === "queue") {
-        setToast({
-          text: "Chưa bật Studio Bridge trong Revit",
-          sub: "Vào tab 'Family Agent' trên Revit và bấm nút 'Studio bridge' (hoặc 'Build pending')",
-          tone: "warn",
-        });
-        // Provide direct download of JSON spec
-        if (result.file) {
-          const link = document.createElement("a");
-          link.href = `/api/download-spec?file=${encodeURIComponent(result.file)}`;
-          link.download = `${spec.name || "Family"}-spec.json`;
-          document.body.appendChild(link);
-          link.click();
-          document.body.removeChild(link);
-        }
-      } else {
-        setToast({ text: result.error ?? "The build failed", tone: "error" });
-      }
-    } catch (error) {
-      setToast({ text: error instanceof Error ? error.message : String(error), tone: "error" });
-    } finally {
-      setBuilding(false);
-    }
-  };
-
-  const handleSaveModel = async () => {
-    if (!spec) return;
-    try {
-      const res = await saveModel({
-        id: currentModelId || undefined,
-        name: spec.name,
-        spec,
-        entries,
-      });
-      if (res.ok && res.id) {
-        setCurrentModelId(res.id);
-        setToast({
-          text: "Đã lưu mô hình thành công!",
-          sub: `ID: ${res.id}`,
-          tone: "ok",
-        });
-      }
-    } catch (error) {
-      setToast({
-        text: `Lưu thất bại: ${error instanceof Error ? error.message : String(error)}`,
-        tone: "error",
-      });
-    }
-  };
-
-  const handleSaveModelAs = async () => {
-    if (!spec) return;
-    const entered = window.prompt("Tên bản mới:", `${spec.name} copy`);
-    const name = entered?.trim();
-    if (!name) return;
-
-    try {
-      // No id: the server stores this as a new saved model and leaves the open one alone.
-      const copySpec: FamilySpec = { ...spec, name };
-      const res = await saveModel({ name, spec: copySpec, entries });
-      if (res.ok && res.id) {
-        applySpec(copySpec);
-        setCurrentModelId(res.id);
-        setToast({
-          text: "Đã lưu thành bản mới!",
-          sub: `Tên: ${name}`,
-          tone: "ok",
-        });
-      }
-    } catch (error) {
-      setToast({
-        text: `Lưu thất bại: ${error instanceof Error ? error.message : String(error)}`,
-        tone: "error",
-      });
-    }
-  };
-
-  const handleOpenLibrary = async () => {
-    setLibraryOpen(true);
-    setHistoryModelId(null);
-    const list = await fetchSavedModels();
-    setSavedList(list);
-  };
-
-  const handleOpenHistory = async (id: string) => {
-    setHistoryModelId(id);
-    setRevisionsLoading(true);
-    setRevisions(await fetchModelHistory(id));
-    setRevisionsLoading(false);
-  };
-
-  const handleRestoreRevision = async (stamp: string) => {
-    if (!historyModelId) return;
-    const revision = await fetchModelRevision(historyModelId, stamp);
-    if (!revision?.spec) {
-      setToast({ text: "Không đọc được bản lưu này", tone: "error" });
-      return;
-    }
-    applySpec(revision.spec, { reset: true });
-    setCurrentModelId(historyModelId);
-    setHistoryModelId(null);
-    setLibraryOpen(false);
-    setToast({
-      text: "Đã khôi phục bản lưu",
-      sub: new Date(revision.savedAt).toLocaleString(),
-      tone: "ok",
-    });
-  };
-
-  const handleLoadModel = async (id: string) => {
-    try {
-      const detail = await fetchSavedModelDetail(id);
-      if (detail && detail.spec) {
-        applySpec(detail.spec, { reset: true });
-        setCurrentModelId(detail.id);
-        if (detail.spec.lod) handleLod(detail.spec.lod);
-        if (Array.isArray(detail.entries) && detail.entries.length > 0) {
-          setEntries(detail.entries);
-        } else {
-          setEntries([
-            {
-              id: newId(),
-              role: "agent",
-              text: `Đã nạp lại mô hình đã lưu: ${detail.spec.name}.\nBạn có thể tiếp tục trò chuyện để yêu cầu chỉnh sửa hoặc thay đổi thông số.`,
-            },
-          ]);
-        }
-        setLibraryOpen(false);
-        setToast({
-          text: `Đã mở mô hình: ${detail.name}`,
-          tone: "ok",
-        });
-      }
-    } catch (error) {
-      setToast({
-        text: `Không thể mở mô hình: ${error instanceof Error ? error.message : String(error)}`,
-        tone: "error",
-      });
-    }
-  };
-
-  const handleDeleteModel = async (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!window.confirm("Bạn có chắc chắn muốn xoá mô hình này khỏi thư viện?")) return;
-    try {
-      await deleteSavedModel(id);
-      setSavedList((curr) => curr.filter((item) => item.id !== id));
-      if (currentModelId === id) {
-        setCurrentModelId(null);
-      }
-      setToast({
-        text: "Đã xoá mô hình",
-        tone: "ok",
-      });
-    } catch (error) {
-      setToast({
-        text: `Xoá thất bại: ${error instanceof Error ? error.message : String(error)}`,
-        tone: "error",
-      });
-    }
-  };
-
-  const handleNewModel = () => {
-    if (spec && !window.confirm("Bắt đầu mô hình mới? Hãy chắc chắn bạn đã bấm Save nếu muốn lưu mô hình hiện tại.")) {
-      return;
-    }
-    applySpec(null, { reset: true });
-    setCurrentModelId(null);
-    setEntries([
-      {
-        id: "seed",
-        role: "agent",
-        text: "Xin chào! Hãy mô tả thiết bị bạn cần dựng hoặc kéo thả tài liệu/bản vẽ (PDF, ảnh) vào đây để tôi bắt đầu thiết kế từ đầu.",
-      },
-    ]);
-  };
-
-  const handleLoadDemo = (key: "fcu" | "pump" | "elbow" | "ystrainer" | "ystrainer-tube") => {
-    let demoRaw: any = null;
-    let userPromptText = "";
-    if (key === "fcu") {
-      demoRaw = fcuExampleRaw;
-      userPromptText = "Dựng FCU âm trần nối ống gió Daikin FXDQ-SPV1 (Demo Preset)";
-    } else if (key === "pump") {
-      demoRaw = pumpExampleRaw;
-      userPromptText = "Dựng bơm ly tâm trục ngang Grundfos NB 50-200 (Demo Preset)";
-    } else if (key === "ystrainer") {
-      demoRaw = ystrainerExampleRaw;
-      userPromptText = "Dựng Y lọc DN80 PN16 bích 8 bulong, nhánh 45 độ, nắp bulong (Demo Preset)";
-    } else if (key === "ystrainer-tube") {
-      demoRaw = ystrainerTubeExampleRaw;
-      userPromptText = "Dựng Y lọc DN80 nhánh tube 45°, bích và nắp vuông góc trục nhánh (Demo Preset)";
-    } else if (key === "elbow") {
-      userPromptText = "Dựng cút gió 90 độ nối ren DN50 (Demo Preset)";
-      demoRaw = {
-        schemaVersion: "1.0",
-        name: "Threaded 90 Deg Duct Elbow DN50",
-        typeName: "Elbow 90 DN50",
-        category: "Duct Elbow",
-        units: "mm",
-        description: "90 degree threaded elbow DN50 with end bands and connectors",
-        parameters: [
-          { name: "Nominal Diameter", type: "Length", group: "Dimensions", value: 50 },
-          { name: "Center Radius", type: "Length", group: "Dimensions", value: 57 },
-          { name: "Body OD", type: "Length", group: "Dimensions", value: 68 },
-          { name: "Band OD", type: "Length", group: "Dimensions", value: 76.5 },
-          { name: "Band Length", type: "Length", group: "Dimensions", value: 12 },
-          { name: "Takeoff Length", type: "Length", group: "Dimensions", value: 69 },
-        ],
-        materials: [
-          { name: "Cast Iron", color: "#61676c", roughness: 0.65, metalness: 0.4 },
-          { name: "Galvanized Trim", color: "#9aa1a6", roughness: 0.45, metalness: 0.5 },
-        ],
-        parts: [
-          {
-            id: "elbow-body",
-            name: "Elbow Center Body",
-            material: "Cast Iron",
-            solid: {
-              kind: "cylinder",
-              axis: "z",
-              base: { x: 0, y: 0, z: -34 },
-              radius: "[Body OD] / 2",
-              height: 68,
-            },
-          },
-          {
-            id: "flange-port-1",
-            name: "End Band Port 1 (+X)",
-            material: "Galvanized Trim",
-            solid: {
-              kind: "cylinder",
-              axis: "x",
-              base: { x: "[Center Radius]", y: 0, z: 0 },
-              radius: "[Band OD] / 2",
-              height: 12,
-            },
-          },
-          {
-            id: "flange-port-2",
-            name: "End Band Port 2 (-Y)",
-            material: "Galvanized Trim",
-            solid: {
-              kind: "cylinder",
-              axis: "y",
-              base: { x: 0, y: "-[Center Radius]", z: 0 },
-              radius: "[Band OD] / 2",
-              height: -12,
-            },
-          },
-        ],
-        connectors: [
-          {
-            id: "conn-1",
-            name: "Connector 1",
-            systemType: "SupplyAir",
-            shape: "round",
-            direction: "out",
-            origin: { x: 69, y: 0, z: 0 },
-            directionVector: { x: 1, y: 0, z: 0 },
-            diameter: 50,
-          },
-          {
-            id: "conn-2",
-            name: "Connector 2",
-            systemType: "SupplyAir",
-            shape: "round",
-            direction: "in",
-            origin: { x: 0, y: -69, z: 0 },
-            directionVector: { x: 0, y: -1, z: 0 },
-            diameter: 50,
-          },
-        ],
-      };
-    }
-
-    if (!demoRaw) return;
-    const parsed = validateSpec(demoRaw).spec;
-
-    // Reset viewport and start simulated Agent run
-    applySpec(null, { reset: true });
-    setSelectedPartId(null);
-    setHiddenPartIds([]);
-    setTransparentPartIds([]);
-    setCurrentModelId(null);
-    setRunning(true);
-    const startSimTime = Date.now();
-    setRunStartedAt(startSimTime);
-    setNow(startSimTime);
-
-    pushEntry({
-      role: "user",
-      text: userPromptText,
-    });
-
-    // Step 1: Reading (t=0)
-    setStage({ stage: "reading", message: "Đang đọc bản vẽ và tài liệu kỹ thuật..." });
-
-    // Step 2: Thinking / Analyzing (t=700ms)
-    setTimeout(() => {
-      setStage({ stage: "thinking", message: "Phân tích đầu nối MEP, kích thước & mặt phẳng làm việc..." });
-    }, 700);
-
-    // Step 3: Progressive Generation directly in real time (Agent dựng từng part như xây nhà)
-    const allParts = parsed.parts || [];
-    const baseDelay = 1500;
-    const partStep = 450; // mỗi part cách nhau 450ms
-
-    // Bắt đầu dựng part đầu tiên
-    setTimeout(() => {
-      setStage({
-        stage: "generating",
-        message: `Đang dựng: ${allParts[0]?.name || "Khung chính"} (1/${allParts.length})`,
-      });
-      applySpec({
-        ...parsed,
-        parts: allParts.slice(0, 1),
-        connectors: [],
-      }, { record: false });
-    }, baseDelay);
-
-    // Các part tiếp theo mọc dần lên
-    for (let i = 2; i <= allParts.length; i++) {
-      setTimeout(() => {
-        setStage({
-          stage: "generating",
-          message: `Đang dựng: ${allParts[i - 1]?.name || `Part ${i}`} (${i}/${allParts.length})`,
-        });
-        applySpec({
-          ...parsed,
-          parts: allParts.slice(0, i),
-          connectors: i === allParts.length ? parsed.connectors : [],
-        }, { record: false });
-      }, baseDelay + (i - 1) * partStep);
-    }
-
-    const totalBuildTime = baseDelay + allParts.length * partStep;
-
-    // Step 4: Checking & validation
-    setTimeout(() => {
-      setStage({ stage: "checking", message: "Kiểm tra ràng buộc công thức & MEP connector..." });
-    }, totalBuildTime + 200);
-
-    // Step 5: Finish
-    setTimeout(() => {
-      setRunning(false);
-      setRunStartedAt(null);
-      setStage(null);
-      applySpec(parsed, { record: false });
-
-      const partCount = parsed.parts?.length ?? 0;
-      const paramCount = parsed.parameters?.length ?? 0;
-      pushEntry({
-        role: "agent",
-        text: `⚡ [Giả lập Agent - 0 token] Đã hoàn thành thiết kế ${parsed.name}.\n${partCount} parts · ${paramCount} parameters`,
-        notes: Array.isArray(parsed.notes)
-          ? parsed.notes
-          : [parsed.notes || "Chạy giả lập kiểm thử giao diện & hiệu ứng dựng tuần tự từng part thời gian thực thành công."],
-        meta: `${((totalBuildTime + 600) / 1000).toFixed(1)}s · Simulated pass`,
-      });
-
-      setToast({
-        text: `Đã hoàn thành dựng mô hình: ${parsed.name}`,
-        tone: "ok",
-      });
-    }, totalBuildTime + 600);
-  };
+  const viewerCaptureRef = useRef<(() => string | null) | null>(null);
+
+  const { toast, setToast } = useToast();
+  const { themeMode, setThemeMode, resolvedTheme } = useTheme();
+  const layout = usePanelLayout();
+
+  const syncDefaultModelRef = useRef<
+    (availableIds: string[], serverDefaultModel?: string | null) => void
+  >(() => {});
+  const { health, serverOnline, setServerOnline } = useServerConnection((result) => {
+    const available = (result.models ?? []).map((entry) => entry.id);
+    syncDefaultModelRef.current(available, result.agent?.model);
+  });
+
+  const modelState = useModelState({ setToast, setMobileTab: layout.setMobileTab });
+  const chat = useDesignChat({ setServerOnline, setToast, setMobileTab: layout.setMobileTab });
+  syncDefaultModelRef.current = chat.syncDefaultModel;
+  const library = useLibrary({ viewerCaptureRef, setToast });
+
+  const stageMessage = chat.stage
+    ? `${chat.stage.message}${chat.elapsedLabel ? ` · ${chat.elapsedLabel}` : ""}`
+    : null;
+  const agentLabel = health
+    ? health.agent.provider === "commandcode"
+      ? "cmdc"
+      : health.agent.model
+    : null;
 
   return (
-    <div className="app">
+    <div className="app" lang={language}>
       <TopBar
-        name={spec?.name ?? "New family"}
-        category={spec?.category ?? "Describe a unit to begin"}
-        hasSpec={Boolean(spec)}
-        reviewed={Boolean(analysis?.ok)}
-        native={native}
-        running={running}
-        agentStage={stage?.stage ?? null}
-        elapsed={elapsedLabel}
-                units={units}
-        onUnits={setUnits}
-        revitVersion={revitVersion}
-        onRevitVersion={setRevitVersion}
-        lod={lod}
-        onLod={handleLod}
-        onBuild={handleBuild}
-        onExportPortable={handleExportPortable}
-        exportingPortable={exportingPortable}
-        canBuild={Boolean(analysis?.ok)}
-        building={building}
-        onSaveModel={handleSaveModel}
-        onSaveModelAs={handleSaveModelAs}
-        onUndo={undoSpec}
-        onRedo={redoSpec}
-        canUndo={canUndo}
-        canRedo={canRedo}
-        onOpenLibrary={handleOpenLibrary}
-        onNewModel={handleNewModel}
-        onLoadDemo={handleLoadDemo}
+        name={modelState.spec?.name ?? t.noFamily}
+        category={modelState.spec?.category ?? t.noFamilyHint}
+        hasSpec={Boolean(modelState.spec)}
+        reviewed={Boolean(modelState.analysis?.ok)}
+        native={modelState.native}
+        running={chat.running}
+        agentStage={chat.stage?.stage ?? null}
+        elapsed={chat.elapsedLabel}
+        units={modelState.units}
+        onUnits={modelState.setUnits}
+        revitVersion={modelState.revitVersion}
+        onRevitVersion={modelState.setRevitVersion}
+        lod={chat.lod}
+        onLod={chat.handleLod}
+        onBuild={modelState.handleBuild}
+        revitConnected={Boolean(health?.revit?.connected)}
+        onExportRfa={() => void modelState.handleExportRfa(Boolean(health?.revit?.connected))}
+        onExportPortable={modelState.handleExportPortable}
+        exportingPortable={modelState.exportingPortable}
+        canBuild={Boolean(modelState.analysis?.ok)}
+        building={modelState.building}
+        onSaveModel={library.handleSaveModel}
+        onSaveModelAs={library.handleSaveModelAs}
+        onUndo={modelState.undoSpec}
+        onRedo={modelState.redoSpec}
+        canUndo={modelState.canUndo}
+        canRedo={modelState.canRedo}
+        onOpenLibrary={library.handleOpenLibrary}
+        onNewModel={library.handleNewModel}
+        onLoadDemo={chat.handleLoadDemo}
+        theme={themeMode}
+        onTheme={setThemeMode}
       />
 
+      <MobileTabs mobileTab={layout.mobileTab} onSelect={layout.setMobileTab} t={t} />
+
       <div
-        className="workspace"
+        className={`workspace ${layout.paramsOpen ? "params-open" : ""}`}
+        data-tab={layout.mobileTab}
         style={
           {
-            "--left-width": `${leftWidth}px`,
-            "--right-width": `${rightWidth}px`,
+            "--left-width": `${layout.leftWidth}px`,
+            "--right-width": `${layout.rightWidth}px`,
           } as CSSProperties
         }
       >
         <ChatPanel
-          entries={entries}
-          running={running}
-          stageMessage={stage ? `${stage.message}${elapsedLabel ? ` · ${elapsedLabel}` : ""}` : null}
-          stageIssues={stage?.issues}
-          onSend={handleSend}
-          onStop={handleStop}
-          disabled={running || uploading}
-          agentReady={health ? health.agent.ready : null}
-          agentLabel={
-            health
-              ? health.agent.provider === "commandcode"
-                ? "cmdc"
-                : health.agent.model
-              : null
+          entries={state.entries}
+          running={chat.running}
+          stageMessage={stageMessage}
+          stageIssues={chat.stage?.issues}
+          onSend={(text, targets) =>
+            void chat.handleSend(text, undefined, targets?.length ? { targets } : undefined)
           }
+          onStop={chat.handleStop}
+          disabled={chat.running || chat.uploading}
+          agentReady={health ? health.agent.ready : null}
+          agentLabel={agentLabel}
           agentDetail={health?.agent.detail ?? null}
           provider={health?.agent.provider ?? null}
-          model={model}
-          onModel={handleModel}
+          model={chat.model}
+          onModel={chat.handleModel}
           availableModels={health?.models}
           backends={health?.backends}
-          onFocusPart={handleFocusPart}
-          attachments={attachments}
-          uploading={uploading}
-          onAttach={handleAttach}
-          onRemoveAttachment={handleRemoveAttachment}
+          onFocusPart={modelState.handleFocusPart}
+          partIds={modelState.spec?.parts.map((part) => part.id) ?? []}
+          targets={chat.chatTargets}
+          onRemoveTarget={chat.handleRemoveTarget}
+          focusSignal={chat.chatFocusSignal}
+          onHighlightParts={(partIds) => {
+            modelState.setHighlightPartIds(partIds);
+            layout.setMobileTab("viewer");
+          }}
+          onUndoSpec={chat.handleUndoSpecEntry}
+          attachments={chat.attachments}
+          uploading={chat.uploading}
+          onAttach={chat.handleAttach}
+          onRemoveAttachment={chat.handleRemoveAttachment}
+          onRetry={chat.handleRetryLast}
+          onAction={chat.handleEntryAction}
+          sessionUsage={chat.sessionUsage}
+          incomplete={chat.incomplete}
+          serverOnline={serverOnline}
         />
 
-        <div
-          className="resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize the agent panel"
-          tabIndex={0}
-          title="Drag to resize · double-click to reset"
-          onPointerDown={(event) => beginResize("left", event)}
-          onDoubleClick={() => setLeftWidth(DEFAULT_LEFT_WIDTH)}
-          onKeyDown={(event) => {
-            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-            event.preventDefault();
-            nudgeWidth("left", event.key);
-          }}
+        <PanelResizer
+          side="left"
+          ariaLabel={t.appResizeAgentPanel}
+          title={t.resizePanel}
+          onPointerDown={layout.beginResize}
+          onDoubleClick={layout.resetWidth}
+          onNudge={layout.nudgeWidth}
         />
 
         <Viewer
-          model={deferredModel}
-          parameters={deferredParameters}
-          materials={spec?.materials ?? []}
-          units={units}
+          model={modelState.previewModel ?? modelState.deferredModel}
+          fileName={modelState.spec?.name ?? undefined}
+          theme={resolvedTheme}
+          skippedCutPartIds={modelState.skippedCutPartIds}
+          onCaptureReady={(capture) => {
+            viewerCaptureRef.current = capture;
+          }}
+          onLoadSample={chat.handleLoadSampleChat}
+          parameters={modelState.deferredParameters}
+          materials={modelState.spec?.materials ?? []}
+          units={modelState.units}
           showGrid={showGrid}
           onToggleGrid={() => setShowGrid((current) => !current)}
           showPlanes={showPlanes}
@@ -1174,203 +182,82 @@ export function App() {
           onToggleConnectors={() => setShowConnectors((current) => !current)}
           showHandles={showHandles}
           onToggleHandles={() => setShowHandles((current) => !current)}
-          selectedPartId={selectedPartId}
-          onSelectPart={setSelectedPartId}
-          hiddenPartIds={hiddenPartIds}
-          onToggleHidePart={handleToggleHidePart}
-          onUnhideAll={handleUnhideAll}
-          transparentPartIds={transparentPartIds}
-          onToggleTransparentPart={handleToggleTransparentPart}
-          onResetTransparent={handleResetTransparent}
-          issuePartIds={issuePartIds}
-          highlightPartIds={highlightPartIds}
-          focusPartId={focusPartId}
-          onUpdateParameter={handleUpdateParameter}
+          selectedPartId={modelState.selectedPartId}
+          onSelectPart={modelState.setSelectedPartId}
+          onSendPartsToChat={chat.handleSendPartsToChat}
+          notes={modelState.modelNotes}
+          onAddNote={modelState.handleAddNote}
+          onFocusNote={modelState.handleFocusNote}
+          focusNote={modelState.focusNote}
+          hiddenPartIds={modelState.hiddenPartIds}
+          onToggleHidePart={modelState.handleToggleHidePart}
+          onUnhideAll={modelState.handleUnhideAll}
+          transparentPartIds={modelState.transparentPartIds}
+          onToggleTransparentPart={modelState.handleToggleTransparentPart}
+          onResetTransparent={modelState.handleResetTransparent}
+          issuePartIds={modelState.issuePartIds}
+          highlightPartIds={modelState.highlightPartIds}
+          focusPartId={modelState.focusPartId}
+          fitSignal={modelState.viewerFitSignal}
+          onUpdateParameter={modelState.handleUpdateParameter}
         />
 
-        <div
-          className="resizer"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="Resize the parameter panel"
-          tabIndex={0}
-          title="Drag to resize · double-click to reset"
-          onPointerDown={(event) => beginResize("right", event)}
-          onDoubleClick={() => setRightWidth(DEFAULT_RIGHT_WIDTH)}
-          onKeyDown={(event) => {
-            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-            event.preventDefault();
-            nudgeWidth("right", event.key);
-          }}
+        <PanelResizer
+          side="right"
+          ariaLabel={t.appResizeParamPanel}
+          title={t.resizePanel}
+          onPointerDown={layout.beginResize}
+          onDoubleClick={layout.resetWidth}
+          onNudge={layout.nudgeWidth}
         />
 
-        {spec && analysis ? (
+        {modelState.spec && modelState.analysis ? (
           <ParameterPanel
-            spec={spec}
-            analysis={analysis}
-            units={units}
-            selectedPartId={selectedPartId}
-            onSelectPart={setSelectedPartId}
-            hiddenPartIds={hiddenPartIds}
-            onToggleHidePart={handleToggleHidePart}
-            transparentPartIds={transparentPartIds}
-            onToggleTransparentPart={handleToggleTransparentPart}
-            onIsolatePart={handleIsolatePart}
-            issuePartIds={issuePartIds}
-            onUpdateParameter={handleUpdateParameter}
-            onAddParameter={handleAddParameter}
-            onHighlightParts={setHighlightPartIds}
+            spec={modelState.spec}
+            analysis={modelState.analysis}
+            units={modelState.units}
+            selectedPartId={modelState.selectedPartId}
+            onSelectPart={modelState.setSelectedPartId}
+            hiddenPartIds={modelState.hiddenPartIds}
+            onToggleHidePart={modelState.handleToggleHidePart}
+            transparentPartIds={modelState.transparentPartIds}
+            onToggleTransparentPart={modelState.handleToggleTransparentPart}
+            onIsolatePart={modelState.handleIsolatePart}
+            issuePartIds={modelState.issuePartIds}
+            onUpdateParameter={modelState.handleUpdateParameter}
+            notes={modelState.modelNotes}
+            notesSending={chat.running}
+            onFocusNote={modelState.handleFocusNote}
+            onUpdateNote={modelState.handleUpdateNote}
+            onDeleteNote={modelState.handleDeleteNote}
+            onToggleNoteResolved={modelState.handleToggleNoteResolved}
+            onSendNote={chat.handleSendNote}
+            onSendAllNotes={chat.handleSendAllNotes}
+            onAddParameter={modelState.handleAddParameter}
+            onHighlightParts={modelState.setHighlightPartIds}
+            onUpdateConnectorHost={modelState.handleUpdateConnectorHost}
+            types={modelState.spec.types ?? []}
+            onChangeTypes={modelState.handleChangeTypes}
+            onPreviewType={modelState.handlePreviewType}
+            onExportTypes={modelState.handleExportTypes}
+            exportingTypes={modelState.exportingTypes}
+            previewTypeActive={Boolean(modelState.previewTypeValues)}
           />
         ) : (
-          <section className="pane right">
-            <div className="pane-header">Parameters</div>
-            <div style={{ padding: 16, color: "#8c8e91", lineHeight: 1.6 }}>
-              Parameters appear here once a family exists.
-            </div>
-          </section>
+          <EmptyParametersPane title={t.paramsTab} hint={t.parametersEmpty} />
         )}
+
+        <ParamsFab
+          open={layout.paramsOpen}
+          onToggle={() => layout.setParamsOpen((current) => !current)}
+          label={layout.paramsOpen ? t.closeParams : t.openParams}
+          tabLabel={t.paramsTab}
+        />
       </div>
 
-      {toast && (
-        <div className={`toast ${toast.tone === "error" ? "error" : ""}`}>
-          {toast.text}
-          {toast.sub && <span className="sub">{toast.sub}</span>}
-        </div>
-      )}
-
-      {libraryOpen && (
-        <div
-          className="modal-backdrop"
-          onClick={() => {
-            setLibraryOpen(false);
-            setHistoryModelId(null);
-          }}
-        >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <div className="title-row">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-                  <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-                </svg>
-                <h3>Thư viện mô hình đã lưu ({savedList.length})</h3>
-              </div>
-              <div className="header-actions">
-                <button type="button" className="btn-ghost" onClick={handleNewModel}>
-                  + Dựng mô hình mới
-                </button>
-                <button
-                  type="button"
-                  className="modal-close"
-                  onClick={() => {
-                    setLibraryOpen(false);
-                    setHistoryModelId(null);
-                  }}
-                >
-                  ×
-                </button>
-              </div>
-            </div>
-
-            <div className="modal-body">
-              {historyModelId && (
-                <div className="history-panel">
-                  <div className="history-head">
-                    <strong>
-                      Lịch sử: {savedList.find((item) => item.id === historyModelId)?.name ?? historyModelId}
-                    </strong>
-                    <button type="button" className="btn-ghost" onClick={() => setHistoryModelId(null)}>
-                      Đóng
-                    </button>
-                  </div>
-                  {revisionsLoading ? (
-                    <p className="sub">Đang tải lịch sử…</p>
-                  ) : revisions.length === 0 ? (
-                    <p className="sub">
-                      Chưa có bản cũ. Lịch sử bắt đầu ghi từ lần Save tiếp theo của mô hình này.
-                    </p>
-                  ) : (
-                    <div className="history-list">
-                      {revisions.map((revision) => (
-                        <div key={revision.stamp} className="history-row">
-                          <span>{new Date(revision.savedAt).toLocaleString()}</span>
-                          <span className="sub">
-                            {revision.parts} parts · {revision.parameters} params
-                          </span>
-                          <button
-                            type="button"
-                            className="btn-ghost"
-                            onClick={() => void handleRestoreRevision(revision.stamp)}
-                          >
-                            Khôi phục
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {savedList.length === 0 ? (
-                <div className="empty-library">
-                  <p>Chưa có mô hình nào được lưu trong thư viện.</p>
-                  <p className="sub">Khi đang xem hoặc chỉnh sửa 1 mô hình trên Web, bấm nút <strong>Save</strong> trên thanh trên cùng để lưu lại.</p>
-                </div>
-              ) : (
-                <div className="saved-model-grid">
-                  {savedList.map((item) => (
-                    <div
-                      key={item.id}
-                      className={`saved-model-card ${currentModelId === item.id ? "active" : ""}`}
-                      onClick={() => handleLoadModel(item.id)}
-                    >
-                      <div className="card-top">
-                        <span className="model-cat">{item.category}</span>
-                        <div className="card-actions">
-                          <button
-                            type="button"
-                            className="btn-history-model"
-                            title="Xem lịch sử các bản lưu"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleOpenHistory(item.id);
-                            }}
-                          >
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                              <circle cx="12" cy="12" r="9" />
-                              <path d="M12 7v5l3 2" />
-                            </svg>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-delete-model"
-                            title="Xoá mô hình này"
-                            onClick={(e) => handleDeleteModel(item.id, e)}
-                          >
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                              <polyline points="3 6 5 6 21 6" />
-                              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                            </svg>
-                          </button>
-                        </div>
-                      </div>
-                      <h4 className="model-name">{item.name}</h4>
-                      <div className="model-meta">
-                        <span>{item.partsCount} parts</span>
-                        <span>·</span>
-                        <span>{item.paramsCount} params</span>
-                        <span>·</span>
-                        <span>{new Date(item.updatedAt).toLocaleDateString()}</span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <ToastBanner toast={toast} onDismiss={() => setToast(null)} />
+      <LibraryModal library={library} currentModelId={state.currentModelId} />
+      <ThumbnailRenderHost thumbJob={library.thumbJob} thumbCaptureRef={library.thumbCaptureRef} />
     </div>
   );
 }
-

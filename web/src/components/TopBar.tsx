@@ -1,12 +1,17 @@
-import { useState, useRef, useEffect } from "react";
-import type { Units } from "../lib/format";
+import { useEffect, useRef, useState } from "react";
+
 import type { Lod } from "../lib/api";
+import type { Units } from "../lib/format";
+import { LANGUAGE_OPTIONS, useI18n } from "../lib/i18n";
+import type { ThemeMode } from "../lib/theme";
 
 export interface AgentPill {
   tone: "ok" | "warn" | "error";
   text: string;
   hint?: string;
 }
+
+type DemoKey = "fcu" | "pump" | "elbow" | "ystrainer" | "ystrainer-tube";
 
 interface Props {
   name: string;
@@ -17,17 +22,19 @@ interface Props {
   running?: boolean;
   agentStage?: string | null;
   elapsed?: string | null;
-    units: Units;
+  units: Units;
   onUnits: (units: Units) => void;
   revitVersion: string;
   onRevitVersion: (version: string) => void;
   lod: Lod;
   onLod: (lod: Lod) => void;
   onBuild?: () => void;
+  onExportRfa?: () => void;
   onExportPortable?: () => void;
   exportingPortable?: boolean;
   canBuild: boolean;
   building?: boolean;
+  revitConnected?: boolean;
   onSaveModel?: () => void;
   onSaveModelAs?: () => void;
   onUndo?: () => void;
@@ -36,17 +43,35 @@ interface Props {
   canRedo?: boolean;
   onOpenLibrary?: () => void;
   onNewModel?: () => void;
-  onLoadDemo?: (key: "fcu" | "pump" | "elbow" | "ystrainer" | "ystrainer-tube") => void;
+  onLoadDemo?: (key: DemoKey) => void;
+  theme: ThemeMode;
+  onTheme: (mode: ThemeMode) => void;
 }
 
-const LOD_OPTIONS: { value: Lod; label: string; hint: string }[] = [
-  { value: 200, label: "200", hint: "LOD 200 · khối bao, 3-10 parts" },
-  { value: 300, label: "300", hint: "LOD 300 · thiết kế thực tế, 5-20 parts" },
-  { value: 350, label: "350", hint: "LOD 350 · phối hợp MEP, 10-40 parts" },
-  { value: 400, label: "400", hint: "LOD 400 · chế tạo, 20-80 parts (phức tạp đến 150)" },
-];
+const LOD_VALUES: Lod[] = [200, 300, 350, 400];
 
-const AGENT_STEPS = ["Read brief", "Design family", "Check model"];
+/** The full "Thêm" menu is the only place the language control fits on a phone. */
+const NARROW_BAR_QUERY = "(max-width: 1199px)";
+
+function useNarrowBar(): boolean {
+  const [narrow, setNarrow] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia(NARROW_BAR_QUERY).matches,
+  );
+
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return;
+    const media = window.matchMedia(NARROW_BAR_QUERY);
+    const update = () => setNarrow(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+
+  return narrow;
+}
 
 function getAgentStepIndex(stage: string | null | undefined): number {
   if (!stage) return 0;
@@ -64,6 +89,67 @@ function Check() {
   );
 }
 
+function Icon({ name }: { name: "book" | "save" | "download" | "plus" | "more" | "undo" | "redo" }) {
+  const common = { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2 } as const;
+  if (name === "book") {
+    return (
+      <svg {...common}>
+        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+      </svg>
+    );
+  }
+  if (name === "save") {
+    return (
+      <svg {...common}>
+        <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+        <polyline points="17 21 17 13 7 13 7 21" />
+        <polyline points="7 3 7 8 15 8" />
+      </svg>
+    );
+  }
+  if (name === "download") {
+    return (
+      <svg {...common}>
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+        <polyline points="7 10 12 15 17 10" />
+        <line x1="12" y1="15" x2="12" y2="3" />
+      </svg>
+    );
+  }
+  if (name === "plus") {
+    return (
+      <svg {...common}>
+        <line x1="12" y1="5" x2="12" y2="19" />
+        <line x1="5" y1="12" x2="19" y2="12" />
+      </svg>
+    );
+  }
+  if (name === "undo") {
+    return (
+      <svg {...common}>
+        <path d="M9 14 4 9l5-5" />
+        <path d="M4 9h9a6 6 0 0 1 0 12h-3" />
+      </svg>
+    );
+  }
+  if (name === "redo") {
+    return (
+      <svg {...common}>
+        <path d="m15 14 5-5-5-5" />
+        <path d="M20 9h-9a6 6 0 0 0 0 12h3" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...common} strokeWidth={2.4}>
+      <circle cx="5" cy="12" r="1.2" />
+      <circle cx="12" cy="12" r="1.2" />
+      <circle cx="19" cy="12" r="1.2" />
+    </svg>
+  );
+}
+
 export function TopBar({
   name,
   category,
@@ -73,7 +159,7 @@ export function TopBar({
   running,
   agentStage,
   elapsed,
-    units,
+  units,
   onUnits,
   revitVersion,
   onRevitVersion,
@@ -81,6 +167,8 @@ export function TopBar({
   onLod,
   onBuild,
   building,
+  revitConnected = false,
+  onExportRfa,
   onExportPortable,
   exportingPortable,
   canBuild,
@@ -93,303 +181,377 @@ export function TopBar({
   onOpenLibrary,
   onNewModel,
   onLoadDemo,
+  theme,
+  onTheme,
 }: Props) {
+  const { t, language, setLanguage } = useI18n();
   const currentStep = getAgentStepIndex(agentStage);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [demoOpen, setDemoOpen] = useState(false);
-  const dropdownRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const narrowBar = useNarrowBar();
+
+  const lodHints: Record<Lod, string> = {
+    200: t.topbarLod200Hint,
+    300: t.topbarLod300Hint,
+    350: t.topbarLod350Hint,
+    400: t.topbarLod400Hint,
+  };
+  const demos: { key: DemoKey; label: string }[] = [
+    { key: "fcu", label: t.topbarDemoFcu },
+    { key: "pump", label: t.topbarDemoPump },
+    { key: "ystrainer", label: t.topbarDemoYStrainer },
+    { key: "ystrainer-tube", label: t.topbarDemoYStrainerTube },
+    { key: "elbow", label: t.topbarDemoElbow },
+  ];
+  const themeOptions: { value: ThemeMode; label: string }[] = [
+    { value: "system", label: t.themeSystem },
+    { value: "light", label: t.themeLight },
+    { value: "dark", label: t.themeDark },
+  ];
 
   useEffect(() => {
-    const handleClickOutside = (e: MouseEvent) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+    if (!menuOpen) return;
+    const onDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setMenuOpen(false);
         setDemoOpen(false);
       }
     };
-    window.addEventListener("mousedown", handleClickOutside);
-    return () => window.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menuOpen]);
+
+  const stages = running
+    ? [t.stageRead, t.stageDesign, t.stageCheck]
+    : [t.draft, t.reviewed, t.nativeFamily];
 
   return (
     <header className="topbar">
       <div className="brand">
         <div className="brand-mark">FA</div>
-        <div style={{ minWidth: 0 }}>
-          <div className="project-name">{hasSpec ? name : "New family"}</div>
-          <div className="project-sub">{category}</div>
+        <div className="brand-text">
+          <div className="project-name">{hasSpec ? name : t.noFamily}</div>
+          <div className="project-sub">{hasSpec ? category : t.noFamilyHint}</div>
         </div>
       </div>
 
       <div className="stages">
-        {running ? (
-          <>
-            {AGENT_STEPS.map((label, index) => {
-              const isDone = index < currentStep;
-              const isActive = index === currentStep;
-              return (
-                <span
-                  key={label}
-                  className={`stage ${isDone ? "done" : ""} ${isActive ? "active" : ""}`}
-                >
-                  <span className="dot">{isDone ? <Check /> : null}</span>
-                  {label}
-                </span>
-              );
-            })}
-            {elapsed && <span className="stage-time">{elapsed}</span>}
-          </>
-        ) : (
-          <>
-            <span className={`stage ${hasSpec ? "done" : ""} ${hasSpec && !reviewed ? "active" : ""}`}>
-              <span className="dot">{hasSpec ? <Check /> : null}</span>
-              Draft
+        {stages.map((label, index) => {
+          const isDone = running
+            ? index < currentStep
+            : index === 0
+              ? hasSpec
+              : index === 1
+                ? reviewed
+                : native;
+          const isActive = running
+            ? index === currentStep
+            : index === 0
+              ? hasSpec && !reviewed
+              : index === 1
+                ? reviewed && !native
+                : false;
+          return (
+            <span key={label} className={`stage ${isDone ? "done" : ""} ${isActive ? "active" : ""}`}>
+              <span className="dot">{isDone ? <Check /> : null}</span>
+              {label}
             </span>
-            <span className={`stage ${reviewed ? "done" : ""} ${hasSpec && !reviewed ? "" : reviewed && !native ? "active" : ""}`}>
-              <span className="dot">{reviewed ? <Check /> : null}</span>
-              Reviewed
-            </span>
-            <span className={`stage ${native ? "done" : ""} ${reviewed && !native ? "active" : ""}`}>
-              <span className="dot">{native ? <Check /> : null}</span>
-              Native family
-            </span>
-          </>
-        )}
+          );
+        })}
+        {running && elapsed && <span className="stage-time">{elapsed}</span>}
       </div>
 
       <div className="top-actions">
-
-        {onLoadDemo && (
-          <div className="demo-dropdown-container" ref={dropdownRef}>
-            <button
-              type="button"
-              className={`btn-secondary btn-demo ${demoOpen ? "active" : ""}`}
-              onClick={() => setDemoOpen((curr) => !curr)}
-              title="Nạp nhanh mô hình mẫu để test tính năng (Không tốn token AI)"
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <polygon points="12 2 2 7 12 12 22 7 12 2" />
-                <polyline points="2 17 12 22 22 17" />
-                <polyline points="2 12 12 17 22 12" />
-              </svg>
-              <span>Demo Presets ▾</span>
-            </button>
-            {demoOpen && (
-              <div className="demo-dropdown-menu show">
-                <div className="demo-dropdown-header">Mẫu thử nghiệm (Offline - 0 token)</div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onLoadDemo("fcu");
-                    setDemoOpen(false);
-                  }}
-                >
-                  🌀 FCU Giấu trần 080 (Trane)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onLoadDemo("pump");
-                    setDemoOpen(false);
-                  }}
-                >
-                  ⚡ Bơm ly tâm thẳng hàng DN80
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onLoadDemo("ystrainer");
-                    setDemoOpen(false);
-                  }}
-                >
-                  🔵 Y lọc bích DN80 PN16, nhánh 45°
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onLoadDemo("ystrainer-tube");
-                    setDemoOpen(false);
-                  }}
-                >
-                  🧪 Y lọc nhánh tube 45° (primitive mới)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onLoadDemo("elbow");
-                    setDemoOpen(false);
-                  }}
-                >
-                  📐 Cút ren 90° Duct Elbow DN50
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {onNewModel && (
-          <button type="button" className="btn-secondary" onClick={onNewModel} title="Bắt đầu tạo mô hình mới (xóa màn hình)">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            <span>New family</span>
-          </button>
-        )}
-
-        {onOpenLibrary && (
-          <button type="button" className="btn-secondary" onClick={onOpenLibrary} title="Mở danh sách các mô hình đã lưu">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-            </svg>
-            <span>Library</span>
-          </button>
-        )}
-
-        {onUndo && onRedo && (
-          <div className="undo-group">
-            <button
-              type="button"
-              className="btn-secondary icon-button"
-              onClick={onUndo}
-              disabled={!canUndo}
-              title="Hoàn tác (Ctrl+Z)"
-              aria-label="Undo"
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M9 14 4 9l5-5" />
-                <path d="M4 9h9a6 6 0 0 1 0 12h-3" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className="btn-secondary icon-button"
-              onClick={onRedo}
-              disabled={!canRedo}
-              title="Làm lại (Ctrl+Shift+Z / Ctrl+Y)"
-              aria-label="Redo"
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="m15 14 5-5-5-5" />
-                <path d="M20 9h-9a6 6 0 0 0 0 12h3" />
-              </svg>
-            </button>
-          </div>
-        )}
-
-        {hasSpec && onSaveModel && (
-          <button type="button" className="btn-secondary" onClick={onSaveModel} title="Lưu mô hình này lại">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
-              <polyline points="17 21 17 13 7 13 7 21" />
-              <polyline points="7 3 7 8 15 8" />
-            </svg>
-            <span>Save</span>
-          </button>
-        )}
-
-        {hasSpec && onSaveModelAs && (
-          <button
-            type="button"
-            className="btn-secondary"
-            onClick={onSaveModelAs}
-            title="Lưu thành một bản mới, giữ nguyên bản đang mở"
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-              <rect x="9" y="9" width="12" height="12" rx="2" />
-              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-            </svg>
-            <span>Save as</span>
-          </button>
-        )}
-
-        <div className="segmented" role="group" aria-label="Units">
-          <button type="button" className={units === "mm" ? "active" : ""} onClick={() => onUnits("mm")}>
-            mm
-          </button>
-          <button
-            type="button"
-            className={units === "ft-in" ? "active" : ""}
-            onClick={() => onUnits("ft-in")}
-          >
-            ft-in
-          </button>
-        </div>
-
         <select
           className="select lod-select"
           value={lod}
           onChange={(event) => onLod(Number(event.target.value) as Lod)}
-          aria-label="Level of detail (LOD)"
-          title={LOD_OPTIONS.find((option) => option.value === lod)?.hint ?? "Level of detail"}
+          aria-label={t.topbarLodLabel}
+          title={lodHints[lod] ?? t.topbarLodFallback}
         >
-          {LOD_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value} title={option.hint}>
-              LOD {option.label}
+          {LOD_VALUES.map((value) => (
+            <option key={value} value={value} title={lodHints[value]}>
+              LOD {value}
             </option>
           ))}
         </select>
 
-        <select
-          className="select"
-          value={revitVersion}
-          onChange={(event) => onRevitVersion(event.target.value)}
-          aria-label="Revit version"
-        >
-          <option value="2024">Revit 2024</option>
-          <option value="2025">Revit 2025</option>
-          <option value="2026">Revit 2026</option>
-        </select>
-
-        {onBuild && (
+        {onOpenLibrary && (
           <button
             type="button"
             className="btn-secondary"
-            onClick={onBuild}
-            disabled={!canBuild || building || exportingPortable}
-            title="Đẩy trực tiếp vào phiên bản Revit đang mở qua Revit Add-in Bridge"
+            onClick={onOpenLibrary}
+            title={t.libraryHint}
           >
-            {building ? (
-              <>
-                <span className="spinner" style={{ width: 11, height: 11, borderTopColor: "#0969da" }} />
-                Đang dựng...
-              </>
-            ) : (
-              <>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <polygon points="5 3 19 12 5 21 5 3" />
-                </svg>
-                <span>Build in Revit</span>
-              </>
-            )}
+            <Icon name="book" />
+            <span>{t.library}</span>
           </button>
         )}
 
-        {onExportPortable && (
+        {hasSpec && onSaveModel && (
+          <button type="button" className="btn-secondary" onClick={onSaveModel} title={t.saveHint}>
+            <Icon name="save" />
+            <span>{t.save}</span>
+          </button>
+        )}
+
+        {(onExportRfa || onExportPortable) && (
           <button
             type="button"
             className="btn-primary"
-            onClick={onExportPortable}
+            onClick={onExportRfa ?? onExportPortable}
             disabled={!canBuild || exportingPortable || building}
-            title="Tải gói chạy 1-Click dựng Native Family (không cần cài Add-in)"
+            title={revitConnected ? t.exportRfaRevitHint : t.exportRfaHint}
           >
-            {exportingPortable ? (
+            {exportingPortable || building ? (
               <>
                 <span className="spinner" style={{ width: 11, height: 11, borderTopColor: "#fff" }} />
-                Đang nén gói...
+                <span>{building ? t.building : t.exportingRfa}</span>
               </>
             ) : (
               <>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="7 10 12 15 17 10" />
-                  <line x1="12" y1="15" x2="12" y2="3" />
-                </svg>
-                <span>Xuất gói RFA</span>
+                <Icon name="download" />
+                <span>{t.exportRfa}</span>
               </>
             )}
           </button>
         )}
 
-        
+        {/* Desktop: the language switch sits in the bar, next to the theme control. */}
+        {!narrowBar && (
+          <div className="segmented lang-switch" role="group" aria-label={t.language} title={t.languageHint}>
+            {LANGUAGE_OPTIONS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                className={language === option.id ? "active" : ""}
+                onClick={() => setLanguage(option.id)}
+                aria-pressed={language === option.id}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="more-wrap" ref={menuRef}>
+          <button
+            type="button"
+            className={`btn-secondary icon-button ${menuOpen ? "active" : ""}`}
+            onClick={() => setMenuOpen((current) => !current)}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            aria-label={t.moreActions}
+            title={t.moreActions}
+          >
+            <Icon name="more" />
+          </button>
+
+          {menuOpen && (
+            <div className="more-menu" role="menu">
+              {onNewModel && (
+                <button
+                  type="button"
+                  className="more-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onNewModel();
+                  }}
+                >
+                  <Icon name="plus" />
+                  <span>{t.newFamily}</span>
+                </button>
+              )}
+
+              {hasSpec && onSaveModelAs && (
+                <button
+                  type="button"
+                  className="more-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onSaveModelAs();
+                  }}
+                >
+                  <Icon name="save" />
+                  <span>{t.saveAs}</span>
+                </button>
+              )}
+
+              {(onUndo || onRedo) && (
+                <div className="more-row">
+                  <button
+                    type="button"
+                    className="more-icon"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onUndo?.();
+                    }}
+                    disabled={!canUndo}
+                    title={t.undo}
+                    aria-label={t.undo}
+                  >
+                    <Icon name="undo" />
+                  </button>
+                  <button
+                    type="button"
+                    className="more-icon"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onRedo?.();
+                    }}
+                    disabled={!canRedo}
+                    title={t.redo}
+                    aria-label={t.redo}
+                  >
+                    <Icon name="redo" />
+                  </button>
+                  <span className="more-label">Undo / Redo</span>
+                </div>
+              )}
+
+              <div className="more-label">{t.units}</div>
+              <div className="more-segmented" role="group" aria-label={t.units}>
+                <button
+                  type="button"
+                  className={units === "mm" ? "active" : ""}
+                  onClick={() => onUnits("mm")}
+                >
+                  mm
+                </button>
+                <button
+                  type="button"
+                  className={units === "ft-in" ? "active" : ""}
+                  onClick={() => onUnits("ft-in")}
+                >
+                  ft-in
+                </button>
+              </div>
+
+              <label className="more-field">
+                <span className="more-label">{t.revitVersion}</span>
+                <select
+                  className="select"
+                  value={revitVersion}
+                  onChange={(event) => onRevitVersion(event.target.value)}
+                  aria-label={t.revitVersion}
+                >
+                  <option value="2024">Revit 2024</option>
+                  <option value="2025">Revit 2025</option>
+                  <option value="2026">Revit 2026</option>
+                </select>
+              </label>
+
+              <div className="more-label">{t.theme}</div>
+              <div className="more-segmented theme-switch" role="group" aria-label={t.theme}>
+                {themeOptions.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    className={theme === option.value ? "active" : ""}
+                    onClick={() => onTheme(option.value)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Mobile: the same three choices live inside "Thêm". */}
+              {narrowBar && (
+                <>
+                  <div className="more-label">{t.language}</div>
+                  <div className="more-segmented" role="group" aria-label={t.language}>
+                    {LANGUAGE_OPTIONS.map((option) => (
+                      <button
+                        key={option.id}
+                        type="button"
+                        className={language === option.id ? "active" : ""}
+                        onClick={() => setLanguage(option.id)}
+                        aria-pressed={language === option.id}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {onBuild && (
+                <button
+                  type="button"
+                  className="more-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onBuild();
+                  }}
+                  disabled={!canBuild || building || exportingPortable}
+                  title={t.buildRevitHint}
+                >
+                  <span className="more-dot" />
+                  <span>{building ? t.building : t.buildRevit}</span>
+                </button>
+              )}
+
+              {hasSpec && onExportPortable && (
+                <button
+                  type="button"
+                  className="more-item"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onExportPortable();
+                  }}
+                  disabled={!canBuild || building || exportingPortable}
+                  title={t.exportPortableMenuHint}
+                >
+                  <Icon name="download" />
+                  <span>{exportingPortable ? t.exportingRfa : t.exportPortableMenu}</span>
+                </button>
+              )}
+
+              {onLoadDemo && (
+                <div className="more-demo">
+                  <button
+                    type="button"
+                    className="more-item"
+                    onClick={() => setDemoOpen((current) => !current)}
+                    aria-expanded={demoOpen}
+                    title={t.demoPresetsHint}
+                  >
+                    <span className="more-dot" />
+                    <span>{t.demoPresets}</span>
+                    <span className="more-caret">{demoOpen ? "▴" : "▾"}</span>
+                  </button>
+                  {demoOpen && (
+                    <div className="more-submenu">
+                      <div className="more-label">{t.demoHeader}</div>
+                      {demos.map((demo) => (
+                        <button
+                          key={demo.key}
+                          type="button"
+                          className="more-item sub"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            setDemoOpen(false);
+                            onLoadDemo(demo.key);
+                          }}
+                        >
+                          {demo.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
     </header>
   );

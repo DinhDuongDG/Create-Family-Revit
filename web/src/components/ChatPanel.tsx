@@ -1,6 +1,61 @@
-import { useEffect, useRef, useState } from "react";
-import type { Issue } from "@family/spec-core";
-import { isImageDocument, type AgentBackends, type CmdcModel, type CustomApiConfig, type UploadedDocument } from "../lib/api";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { MAX_CHAT_ATTACHMENTS, type FamilySpec, type Issue } from "@family/spec-core";
+import {
+  isImageDocument,
+  type AgentBackends,
+  type CmdcModel,
+  type UploadedDocument,
+} from "../lib/api";
+import type { ApiKeyStatus } from "./ApiKeyPanel";
+
+const ApiKeyPanel = lazy(() => import("./ApiKeyPanel").then((m) => ({ default: m.ApiKeyPanel })));
+
+function hasSavedApiKey(): boolean {
+  try {
+    const raw = localStorage.getItem("custom_api_config");
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { apiKey?: unknown; baseUrl?: unknown };
+    return Boolean(parsed?.apiKey || parsed?.baseUrl);
+  } catch {
+    return false;
+  }
+}
+import { isApiReady } from "../lib/api-key";
+import { useI18n } from "../lib/i18n";
+import type { SpecDiff } from "../lib/spec-diff";
+import type { ChatTarget } from "../lib/annotations";
+
+export interface ResolutionRow {
+  name: string;
+  value: unknown;
+  level?: number;
+  source?: string;
+}
+
+/** 1-2 read values (green), 3 measured by scale (amber), 4-5 assumptions (grey). */
+function levelClass(level?: number): string {
+  if (level === undefined || level === null) return "lvl-assumed";
+  if (level <= 2) return "lvl-exact";
+  if (level === 3) return "lvl-measured";
+  return "lvl-assumed";
+}
+
+/** Render `formula` spans from a note as small inline code without a markdown dependency. */
+function InlineCode({ text }: { text: string }) {
+  return (
+    <>
+      {text.split(/(`[^`]+`)/g).map((part, index) =>
+        part.startsWith("`") && part.endsWith("`") ? (
+          <code key={index} className="chat-inline-code">
+            {part.slice(1, -1)}
+          </code>
+        ) : (
+          <span key={index}>{part}</span>
+        ),
+      )}
+    </>
+  );
+}
 
 export interface ChatEntry {
   id: string;
@@ -8,18 +63,52 @@ export interface ChatEntry {
   text: string;
   tone?: "normal" | "error";
   meta?: string;
+  /** Structured meta for a finished design turn. */
+  metaInfo?: {
+    elapsed?: string;
+    model?: string;
+    calls?: number;
+    inChars?: number;
+    outChars?: number;
+    cached?: string;
+    local?: boolean;
+  };
   issues?: Issue[];
+  /** Assumptions introduced this turn. */
   notes?: string[];
+  /** Assumptions carried over from earlier turns, collapsed by default. */
+  oldNotes?: string[];
+  changes?: SpecDiff;
+  check?: {
+    ok: boolean;
+    errors: number;
+    warnings: number;
+    missing?: string[];
+  };
+  /** Spec before this turn, used by the undo button on the result card. */
+  undoSpec?: FamilySpec | null;
+  /** Parts / notes attached to a user message. */
+  targets?: ChatTarget[];
+  /** Warnings from the run (separate from the assumptions in `notes`). */
+  warnings?: string[];
+  /** Parameter values the agent used, with where each one came from. */
+  resolution?: ResolutionRow[];
   attachments?: UploadedDocument[];
+  action?: {
+    label: string;
+    kind?: "retry" | "use-sample" | "open-api" | "fresh";
+    sampleId?: string;
+  };
+  /** Raw provider error, kept for the collapsible details block. */
+  details?: string;
 }
-
 
 interface Props {
   entries: ChatEntry[];
   running: boolean;
   stageMessage: string | null;
   stageIssues: Issue[] | undefined;
-  onSend: (text: string) => void;
+  onSend: (text: string, targets?: ChatTarget[]) => void;
   onStop: () => void;
   disabled: boolean;
   agentReady: boolean | null;
@@ -31,156 +120,31 @@ interface Props {
   availableModels?: CmdcModel[];
   backends?: AgentBackends;
   onFocusPart?: (partId: string) => void;
+  /** Parts currently present in the spec; missing target chips read "changed". */
+  partIds?: string[];
+  targets?: ChatTarget[];
+  onRemoveTarget?: (index: number) => void;
+  /** Bump this to focus the composer after the viewer adds chips. */
+  focusSignal?: number;
+  /** Highlight every part changed in one turn on the 3D model. */
+  onHighlightParts?: (partIds: string[]) => void;
+  /** Restore the spec snapshot from before a design turn. */
+  onUndoSpec?: (spec: FamilySpec | null) => void;
   attachments: UploadedDocument[];
   uploading: boolean;
   onAttach: (files: File[]) => void;
   onRemoveAttachment: (index: number) => void;
+  onRetry?: () => void;
+  onAction?: (action: NonNullable<ChatEntry["action"]>) => void;
+  /** Model calls spent in this session, per model. */
+  sessionUsage?: Record<string, number>;
+  /** Missing requirement items; when set the spec is not ready to build. */
+  incomplete?: string[] | null;
+  /** Liveness of the local API; false overrides every model-specific status. */
+  serverOnline?: boolean | null;
 }
 
 const EMPTY_MODELS: CmdcModel[] = [];
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-/**
- * Tự động nhận diện loại API và model mặc định từ API Key hoặc chuỗi nhập.
- */
-function analyzeKeyOrInput(keyInput: string): { provider: string; label: string; defaultBaseUrl: string; defaultModel: string } {
-  const trimmed = (keyInput || "").trim();
-
-  // 1. Google Gemini API: thường bắt đầu bằng AIzaSy...
-  if (trimmed.startsWith("AIzaSy") || trimmed.includes("AIza")) {
-    return {
-      provider: "gemini",
-      label: "Google Gemini API",
-      defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
-      defaultModel: "gemini-2.5-flash",
-    };
-  }
-
-  // 2. Anthropic API: thường bắt đầu bằng sk-ant-...
-  if (trimmed.startsWith("sk-ant-")) {
-    return {
-      provider: "anthropic",
-      label: "Anthropic Claude API",
-      defaultBaseUrl: "https://api.anthropic.com/v1",
-      defaultModel: "claude-3-7-sonnet-latest",
-    };
-  }
-
-  // 3. OpenRouter: thường bắt đầu bằng sk-or-...
-  if (trimmed.startsWith("sk-or-")) {
-    return {
-      provider: "openai",
-      label: "OpenRouter API",
-      defaultBaseUrl: "https://openrouter.ai/api/v1",
-      defaultModel: "anthropic/claude-3.7-sonnet",
-    };
-  }
-
-  // 4. Groq, xAI, Perplexity: OpenAI-compatible providers with distinct prefixes.
-  if (trimmed.startsWith("gsk_")) {
-    return {
-      provider: "openai",
-      label: "Groq API",
-      defaultBaseUrl: "https://api.groq.com/openai/v1",
-      defaultModel: "llama-3.3-70b-versatile",
-    };
-  }
-
-  if (trimmed.startsWith("xai-")) {
-    return {
-      provider: "openai",
-      label: "xAI API",
-      defaultBaseUrl: "https://api.x.ai/v1",
-      defaultModel: "grok-4",
-    };
-  }
-
-  if (trimmed.startsWith("pplx-")) {
-    return {
-      provider: "openai",
-      label: "Perplexity API",
-      defaultBaseUrl: "https://api.perplexity.ai",
-      defaultModel: "sonar",
-    };
-  }
-
-  // 5. DeepSeek: thường bắt đầu bằng sk-... nhưng có thể là deepseek hoặc openai
-  if (trimmed.startsWith("sk-") && trimmed.length === 34) {
-    return {
-      provider: "openai",
-      label: "DeepSeek API",
-      defaultBaseUrl: "https://api.deepseek.com/v1",
-      defaultModel: "deepseek-chat",
-    };
-  }
-
-  // 5. OpenAI hoặc chuẩn tương thích
-  if (trimmed.startsWith("sk-proj-") || trimmed.startsWith("sk-")) {
-    return {
-      provider: "openai",
-      label: "OpenAI API",
-      defaultBaseUrl: "https://api.openai.com/v1",
-      defaultModel: "gpt-4o",
-    };
-  }
-
-  // Nếu người dùng dán URL vào
-  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
-    const lower = trimmed.toLowerCase();
-    if (lower.includes("googleapis.com")) {
-      return {
-        provider: "gemini",
-        label: "Google Gemini API",
-        defaultBaseUrl: trimmed,
-        defaultModel: "gemini-2.5-flash",
-      };
-    }
-    if (lower.includes("anthropic.com")) {
-      return {
-        provider: "anthropic",
-        label: "Anthropic Claude API",
-        defaultBaseUrl: trimmed,
-        defaultModel: "claude-3-7-sonnet-latest",
-      };
-    }
-    return {
-      provider: "openai",
-      label: "OpenAI-compatible Endpoint",
-      defaultBaseUrl: trimmed,
-      defaultModel: "gpt-4o",
-    };
-  }
-
-  // Mặc định là Google Gemini nếu chưa nhập
-  return {
-    provider: "gemini",
-    label: "Tự động nhận diện",
-    defaultBaseUrl: "https://generativelanguage.googleapis.com/v1beta",
-    defaultModel: "gemini-2.5-flash",
-  };
-}
-
-const DEFAULT_BASE_URLS = new Set([
-  "https://generativelanguage.googleapis.com/v1beta",
-  "https://api.openai.com/v1",
-  "https://api.anthropic.com/v1",
-  "https://openrouter.ai/api/v1",
-  "https://api.deepseek.com/v1",
-  "https://api.groq.com/openai/v1",
-  "https://api.x.ai/v1",
-  "https://api.perplexity.ai",
-]);
-
-const SUGGESTIONS = [
-  "Bơm ly tâm trục ngang DN80 xả DN65, động cơ 15 kW, bệ đỡ thép hình U",
-  "FCU giấu trần nối ống gió 800 CFM, 3 hàng coil, hộp hồi kèm lưới lọc G4",
-  "Quạt thông gió gắn tường cánh 350 mm, chớp lật trọng lực, động cơ 1 pha",
-];
 
 export function ChatPanel({
   entries,
@@ -197,180 +161,34 @@ export function ChatPanel({
   availableModels,
   backends,
   onFocusPart,
+  partIds = [],
+  targets = [],
+  onRemoveTarget,
+  focusSignal = 0,
+  onHighlightParts,
+  onUndoSpec,
   attachments,
   uploading,
   onAttach,
   onRemoveAttachment,
+  onRetry,
+  onAction,
+  sessionUsage,
+  incomplete,
+  serverOnline,
 }: Props) {
+  const { t, formatDate, formatDateTime, formatNumber, localizeIssue } = useI18n();
+
   const [draft, setDraft] = useState("");
   const [preview, setPreview] = useState<UploadedDocument | null>(null);
+  const [dragging, setDragging] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-  const [showAdvancedUrl, setShowAdvancedUrl] = useState(false);
 
-  // Custom API configuration state
-  const [apiConfig, setApiConfig] = useState<CustomApiConfig>(() => {
-    try {
-      const saved = localStorage.getItem("custom_api_config");
-      if (saved) return JSON.parse(saved);
-    } catch {}
-    return {
-      baseUrl: "https://generativelanguage.googleapis.com/v1beta",
-      apiKey: "",
-      model: "gemini-2.5-flash",
-    };
-  });
-
-  // Verification state for custom API
-  const [apiVerification, setApiVerification] = useState<{
-    checked: boolean;
-    valid: boolean;
-    checking: boolean;
-    error?: string;
-    models?: string[];
-  }>({ checked: false, valid: false, checking: false });
-
-  const detected = analyzeKeyOrInput(apiConfig.apiKey || apiConfig.baseUrl);
-  const selectedModelRef = useRef(apiConfig.model);
-  selectedModelRef.current = apiConfig.model;
-
-  // Debounce check API Key validity when user changes apiKey or baseUrl
-  useEffect(() => {
-    if (model !== "custom:api") return;
-
-    const trimmedKey = apiConfig.apiKey?.trim();
-    if (!trimmedKey) {
-      setApiVerification({ checked: true, valid: false, checking: false, error: "Chưa nhập API Key", models: [] });
-      return;
-    }
-
-    setApiVerification((prev) => ({ ...prev, checking: true }));
-
-    const timer = setTimeout(async () => {
-      try {
-        const res = await fetch("/api/verify-api", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            baseUrl: apiConfig.baseUrl,
-            apiKey: trimmedKey,
-            model: selectedModelRef.current,
-          }),
-        });
-        const data = await res.json();
-        const models = Array.isArray(data.models)
-          ? data.models.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0)
-          : [];
-        setApiVerification({
-          checked: true,
-          valid: Boolean(data.ok),
-          checking: false,
-          error: data.ok ? undefined : data.error || "API Key không hợp lệ",
-          models,
-        });
-        if (data.ok && models.length > 0) {
-          setApiConfig((prev) => {
-            // Keep a model the user typed explicitly; only replace an empty or
-            // still-default model that this provider no longer serves.
-            const shouldPick =
-              !prev.model || (prev.model === detected.defaultModel && !models.includes(prev.model));
-            if (!shouldPick) return prev;
-            const next = { ...prev, model: models[0] };
-            try {
-              localStorage.setItem("custom_api_config", JSON.stringify(next));
-            } catch {}
-            return next;
-          });
-        }
-      } catch (err: any) {
-        setApiVerification({
-          checked: true,
-          valid: false,
-          checking: false,
-          error: err?.message || "Không thể kết nối tới server xác minh",
-          models: [],
-        });
-      }
-    }, 600);
-
-    return () => clearTimeout(timer);
-  }, [apiConfig.apiKey, apiConfig.baseUrl, detected.defaultModel, model]);
-
-  // A model present in /models can still be retired or temporarily unavailable.
-  // Probe only the selected model, drop it when the provider rejects it, and
-  // move to the next scanned model instead of wasting a full design request.
-  useEffect(() => {
-    if (model !== "custom:api" || !apiVerification.valid) return;
-    const key = apiConfig.apiKey?.trim();
-    const current = apiConfig.model;
-    if (!key || !current || !apiVerification.models?.includes(current)) return;
-
-    let cancelled = false;
-    const timer = setTimeout(async () => {
-      try {
-        const res = await fetch("/api/check-model", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            baseUrl: apiConfig.baseUrl,
-            apiKey: key,
-            model: current,
-          }),
-        });
-        const data = await res.json();
-        if (cancelled || data.ok || !data.unavailable) return;
-
-        const remaining = apiVerification.models!.filter((id) => id !== current);
-        setApiVerification((prev) => ({
-          ...prev,
-          models: (prev.models ?? []).filter((id) => id !== current),
-        }));
-        if (remaining.length > 0) {
-          const next = { ...apiConfig, model: remaining[0] };
-          setApiConfig(next);
-          try {
-            localStorage.setItem("custom_api_config", JSON.stringify(next));
-          } catch {}
-        }
-      } catch {
-        // Network errors are transient; keep the model selectable.
-      }
-    }, 400);
-
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [apiConfig, apiVerification.models, apiVerification.valid, model]);
-
-  const handleApiKeyChange = (rawKey: string) => {
-    const trimmed = rawKey.trim();
-    const info = analyzeKeyOrInput(trimmed);
-    const currentBase = (apiConfig.baseUrl || "").trim().replace(/\/+$/, "");
-    // Do not discard an endpoint the user configured deliberately when they
-    // paste or edit the key afterwards. Only replace known provider defaults.
-    const keepCustomBase = Boolean(currentBase) && !DEFAULT_BASE_URLS.has(currentBase);
-    const newConfig = {
-      ...apiConfig,
-      apiKey: trimmed,
-      baseUrl: keepCustomBase ? apiConfig.baseUrl : info.defaultBaseUrl || apiConfig.baseUrl,
-      model: (!apiConfig.model || apiConfig.model === "gemini-2.5-flash" || apiConfig.model === "gpt-4o" || apiConfig.model === "claude-3-7-sonnet-latest")
-        ? info.defaultModel
-        : apiConfig.model,
-    };
-    setApiConfig(newConfig);
-    try {
-      localStorage.setItem("custom_api_config", JSON.stringify(newConfig));
-    } catch {}
-  };
-
-  const saveApiConfig = (newConfig: CustomApiConfig) => {
-    setApiConfig(newConfig);
-    try {
-      localStorage.setItem("custom_api_config", JSON.stringify(newConfig));
-    } catch {}
-  };
+  // Direct API panel: it owns the key, verification and model selection.
+  const [apiPanelOpen, setApiPanelOpen] = useState(false);
+  const [apiStatus, setApiStatus] = useState<ApiKeyStatus | null>(null);
 
   // User-aware auto scroll: only auto-scroll down if user is already near the bottom
   const isNearBottomRef = useRef(true);
@@ -399,19 +217,22 @@ export function ChatPanel({
     return () => window.removeEventListener("keydown", onKey);
   }, [preview]);
 
+  useEffect(() => {
+    if (focusSignal > 0) inputRef.current?.focus();
+  }, [focusSignal]);
+
   const submit = () => {
     const text = draft.trim();
     if (!text || disabled) return;
     setDraft("");
-    onSend(text);
+    onSend(text, targets.length > 0 ? targets : undefined);
     if (inputRef.current) inputRef.current.style.height = "auto";
   };
 
   const modelList: CmdcModel[] = availableModels ?? EMPTY_MODELS;
   const hasModels = modelList.length > 0;
-  const modelValue = hasModels && modelList.some((entry) => entry.id === model)
-    ? model
-    : (modelList[0]?.id ?? "");
+  const modelValue =
+    hasModels && modelList.some((entry) => entry.id === model) ? model : (modelList[0]?.id ?? "");
 
   // The server lists only CLIs that exist on this machine. If the stored selection
   // is gone (other machine, uninstalled CLI), fall back to the first available one.
@@ -431,6 +252,11 @@ export function ChatPanel({
 
   const isCustomApi = modelValue === "custom:api";
 
+  // Choosing Direct API in the header opens the panel; it can also be opened alone.
+  useEffect(() => {
+    if (isCustomApi) setApiPanelOpen(true);
+  }, [isCustomApi]);
+
   // Readiness belongs to the backend behind the selected model, not to the default CLI.
   const backendKey = modelValue.startsWith("agy:")
     ? "agy"
@@ -443,57 +269,123 @@ export function ChatPanel({
 
   // Calculate real-time status for the selected model
   let isCurrentModelReady = modelBackendReady === true;
-  let statusText = modelBackendReady ? "Sẵn sàng" : "Đang kết nối...";
+  let statusText = modelBackendReady ? t.chatStatusReady : t.chatStatusConnecting;
   let statusTone: "ok" | "warn" | "error" = modelBackendReady ? "ok" : "warn";
-  let statusHint = agentDetail || "Agent đang hoạt động sẵn sàng nhận yêu cầu";
+  let statusHint = agentDetail || t.chatStatusReadyHint;
 
-  if (isCustomApi) {
+  if (serverOnline === false) {
+    // The API itself is unreachable: no model can run, whatever is selected.
+    isCurrentModelReady = false;
+    statusText = t.chatStatusServerOffline;
+    statusTone = "error";
+    statusHint = t.chatStatusServerOfflineHint;
+  } else if (isCustomApi) {
     // A machine without any CLI can still work through Direct API, so this status
-    // must not inherit the "no CLI installed" readiness of the default backend.
-    if (!apiConfig.apiKey?.trim()) {
+    // comes from the panel instead of the CLI readiness probe.
+    if (isApiReady(apiStatus)) {
+      isCurrentModelReady = true;
+      statusText = t.chatStatusReady;
+      statusTone = "ok";
+      const apiProvider = apiStatus?.provider ?? "Direct API";
+      const apiCount = formatNumber(apiStatus?.count ?? 0);
+      statusHint =
+        t.chatStatusApiReadyHint(apiProvider, apiCount) +
+        (apiStatus?.revalidating ? ` · ${t.chatStatusApiRefreshing}` : "");
+    } else if (!apiStatus || apiStatus.state === "idle") {
       isCurrentModelReady = false;
-      statusText = "Không kết nối";
-      statusTone = "error";
-      statusHint = "Chưa nhập API Key";
-    } else if (apiVerification.checking) {
+      statusText = t.chatStatusNoKey;
+      statusTone = "warn";
+      statusHint = t.chatStatusNoKeyHint;
+    } else if (apiStatus.state === "checking") {
       isCurrentModelReady = false;
-      statusText = "Đang kiểm tra...";
-      statusTone = "error";
-      statusHint = "Đang kiểm tra tính hợp lệ của API Key...";
-    } else if (apiVerification.checked && !apiVerification.valid) {
+      statusText = t.chatStatusChecking;
+      statusTone = "warn";
+      statusHint = t.chatStatusCheckingHint;
+    } else if (apiStatus.state === "error") {
       isCurrentModelReady = false;
-      statusText = "Không kết nối";
+      statusText = t.chatStatusDisconnected;
       statusTone = "error";
-      statusHint = apiVerification.error || "API Key không hợp lệ hoặc sai endpoint";
+      statusHint = apiStatus.error || t.chatStatusBadKey;
     } else {
       isCurrentModelReady = true;
-      statusText = "Sẵn sàng";
+      statusText = t.chatStatusReady;
       statusTone = "ok";
-      statusHint = `${detected.label} · Model: ${apiConfig.model || detected.defaultModel}`;
+      statusHint = t.chatStatusApiReadyHint(apiStatus.provider, formatNumber(apiStatus.count));
     }
   } else if (modelBackendReady === false) {
     isCurrentModelReady = false;
-    statusText = "Không kết nối";
+    statusText = t.chatStatusDisconnected;
     statusTone = "error";
-    statusHint = `Không tìm thấy CLI cho model "${modelValue || backendKey}" trên máy — chọn model từ CLI đang cài hoặc Direct API`;
+    statusHint = t.chatStatusCliMissing(modelValue || backendKey);
   }
+
+  const suggestions = [t.chatSuggestionPump, t.chatSuggestionFcu, t.chatSuggestionFan];
+
+  const formatSize = (bytes: number): string => {
+    if (bytes < 1024) return `${formatNumber(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${formatNumber(Math.round(bytes / 1024))} KB`;
+    return `${formatNumber(bytes / (1024 * 1024), { maximumFractionDigits: 1 })} MB`;
+  };
+
+  /** Locale-aware `2025-9-20-10-30` stamp used in the exported file name. */
+  const exportStamp = (): string => {
+    const now = new Date();
+    const day = formatDate(now);
+    const clock = formatDateTime(now).replace(day, "").trim();
+    return `${day} ${clock}`.replace(/[^\d]+/g, "-").replace(/^-+|-+$/g, "");
+  };
+
+  const downloadResolutionCsv = (rows: ResolutionRow[]) => {
+    const cell = (value: unknown) => `"${String(value ?? "").replace(/"/g, '""')}"`;
+    const csv = [
+      [t.parameters, t.chatColumnValue, t.chatColumnLevel, t.chatColumnSource].map(cell).join(","),
+      ...rows.map((row) =>
+        [row.name, row.value, row.level ?? "", row.source ?? ""].map(cell).join(","),
+      ),
+    ].join("\n");
+
+    const url = URL.createObjectURL(new Blob([`\ufeff${csv}`], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${t.chatCsvFileName}-${exportStamp()}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
 
   return (
     <section className="pane left">
-      <div className="pane-header" style={{ justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "nowrap" }}>
+      <div
+        className="pane-header"
+        style={{
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 6,
+          flexWrap: "nowrap",
+        }}
+      >
         <span style={{ flexShrink: 0 }}>Agent</span>
 
-        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, maxWidth: "calc(100% - 60px)", flexWrap: "wrap", justifyContent: "flex-end", rowGap: 6 }}>
+        <div
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            maxWidth: "calc(100% - 60px)",
+            flexWrap: "wrap",
+            justifyContent: "flex-end",
+            rowGap: 6,
+          }}
+        >
           <select
             className="model-select"
             value={modelValue}
             onChange={(event) => onModel(event.target.value)}
             disabled={!hasModels}
-            title="Chọn CLI hoặc Direct API"
+            title={t.chatModelSelectTitle}
             aria-label="Agent model"
             style={{ maxWidth: 150, flexShrink: 1, minWidth: 0 }}
           >
-            {!hasModels && <option value="">Agent chưa sẵn sàng</option>}
+            {!hasModels && <option value="">{t.chatAgentNotReady}</option>}
             {Object.entries(groupedModels).map(([group, items]) => (
               <optgroup key={group} label={group}>
                 {items.map((entry) => (
@@ -504,6 +396,27 @@ export function ChatPanel({
               </optgroup>
             ))}
           </select>
+
+          {!apiPanelOpen && (
+            <button
+              type="button"
+              className="model-api-button"
+              onClick={() => setApiPanelOpen(true)}
+              aria-label={t.chatUseApiKeyAria}
+            >
+              {t.chatUseApiKey}
+            </button>
+          )}
+
+          {incomplete && incomplete.length > 0 && (
+            <span
+              className="agent-pill incomplete"
+              title={incomplete.join("\n")}
+              data-testid="incomplete-pill"
+            >
+              ⚠ {t.chatIncomplete}
+            </span>
+          )}
 
           <span
             className={`agent-pill ${statusTone} ${statusTone === "ok" ? "agent-pill-pulse" : ""}`}
@@ -516,108 +429,56 @@ export function ChatPanel({
         </div>
       </div>
 
-      {isCustomApi && (
-        <div className="api-config">
-          <div className="api-config-head">
-            <span className="api-config-title">Cấu hình API</span>
-            {apiVerification.checking ? (
-              <span className="api-config-status">
-                <span className="api-config-dot" />
-                Đang xác thực &amp; quét model
+      {sessionUsage && Object.keys(sessionUsage).length > 0 && (
+        <div className="session-usage" data-testid="session-usage">
+          <span className="session-usage-title">{t.chatSessionUsage}</span>
+          {Object.entries(sessionUsage)
+            .sort((a, b) => b[1] - a[1])
+            .map(([modelId, count]) => (
+              <span
+                key={modelId}
+                className="session-usage-item"
+                title={t.chatSessionCalls(formatNumber(count))}
+              >
+                {modelId} ×{formatNumber(count)}
               </span>
-            ) : apiVerification.checked && apiVerification.valid ? (
-              <span className="api-config-status ok">
-                <span className="api-config-dot" />
-                Đã xác thực
-                {apiVerification.models?.length ? ` · ${apiVerification.models.length} model` : ""}
-              </span>
-            ) : apiVerification.checked && apiConfig.apiKey?.trim() ? (
-              <span className="api-config-status error">
-                <span className="api-config-dot" />
-                Key không hợp lệ
-              </span>
-            ) : null}
-          </div>
-
-          <div className="api-config-grid">
-            <label className="api-field">
-              <span>API key (tự nhận diện Google / Claude / OpenAI)</span>
-              <input
-                type="password"
-                className={
-                  apiVerification.checked && !apiVerification.valid && apiConfig.apiKey?.trim() ? "invalid" : undefined
-                }
-                placeholder="AIzaSy… hoặc sk-…"
-                value={apiConfig.apiKey}
-                onChange={(e) => handleApiKeyChange(e.target.value)}
-              />
-            </label>
-            <label className="api-field">
-              <span>
-                Model
-                {apiVerification.models?.length
-                  ? ` · ${apiVerification.models.length} model khả dụng`
-                  : " (tự quét sau khi nhập key)"}
-              </span>
-              {apiVerification.models && apiVerification.models.length > 0 ? (
-                <select
-                  className="api-model-select"
-                  value={apiConfig.model}
-                  onChange={(e) => saveApiConfig({ ...apiConfig, model: e.target.value })}
-                  aria-label="Chọn model đã quét"
-                >
-                  {!apiConfig.model && <option value="">Chọn model…</option>}
-                  {apiConfig.model && !apiVerification.models.includes(apiConfig.model) && (
-                    <option value={apiConfig.model}>{apiConfig.model} (hiện tại)</option>
-                  )}
-                  {apiVerification.models.map((id) => (
-                    <option key={id} value={id}>
-                      {id}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  type="text"
-                  placeholder={`Mặc định: ${detected.defaultModel}`}
-                  value={apiConfig.model}
-                  onChange={(e) => saveApiConfig({ ...apiConfig, model: e.target.value })}
-                  autoComplete="off"
-                />
-              )}
-            </label>
-          </div>
-
-          <button
-            type="button"
-            className="api-advanced-toggle"
-            onClick={() => setShowAdvancedUrl(!showAdvancedUrl)}
-          >
-            {showAdvancedUrl ? "Ẩn endpoint URL" : "Tùy chỉnh endpoint URL (proxy / Ollama)"}
-          </button>
-
-          {showAdvancedUrl && (
-            <label className="api-field">
-              <span>Endpoint URL</span>
-              <input
-                type="text"
-                placeholder={detected.defaultBaseUrl}
-                value={apiConfig.baseUrl}
-                onChange={(e) => saveApiConfig({ ...apiConfig, baseUrl: e.target.value })}
-              />
-            </label>
-          )}
+            ))}
         </div>
+      )}
+
+      {(apiPanelOpen || modelValue === "custom:api" || hasSavedApiKey()) && (
+        <Suspense fallback={null}>
+          <ApiKeyPanel
+            model={modelValue}
+            onModel={onModel}
+            open={apiPanelOpen}
+            onClose={() => setApiPanelOpen(false)}
+            onStatus={setApiStatus}
+          />
+        </Suspense>
       )}
 
       <div className="chat-scroll" ref={scrollRef} onScroll={handleScroll}>
         {entries.length === 0 && (
           <div className="chat-empty">
-            <h2>Describe the family you need</h2>
-            Sizes, arrangement, connections, materials. The outline appears in seconds, the full
-            detail follows.
+            <div className="chat-empty-icon" aria-hidden="true">
+              <svg
+                width="34"
+                height="34"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.3"
+              >
+                <path d="M3 7l9-4 9 4-9 4-9-4z" />
+                <path d="M3 12l9 4 9-4M3 17l9 4 9-4" />
+              </svg>
+            </div>
+            <h2>{t.chatEmptyTitle}</h2>
+            <p>{t.chatEmptyBody}</p>
             <div className="suggestions">
-              {SUGGESTIONS.map((suggestion) => (
+              <span className="suggestions-label">{t.chatTrySuggestions}</span>
+              {suggestions.map((suggestion) => (
                 <button
                   key={suggestion}
                   type="button"
@@ -647,7 +508,7 @@ export function ChatPanel({
                         className="msg-user-thumb"
                         onClick={() => setPreview(doc)}
                         title={doc.name}
-                        aria-label={`Xem ${doc.name}`}
+                        aria-label={t.chatViewImage(doc.name)}
                       >
                         <img src={doc.url} alt={doc.name} draggable={false} />
                       </button>
@@ -659,55 +520,369 @@ export function ChatPanel({
                   )}
                 </div>
               )}
+              {entry.targets && entry.targets.length > 0 && (
+                <div className="msg-user-targets">
+                  {entry.targets.map((target, index) => {
+                    const missing = !partIds.includes(target.partId);
+                    return (
+                      <button
+                        key={`${target.partId}-${target.noteId ?? index}`}
+                        type="button"
+                        className={`msg-user-target${missing ? " stale" : ""}${
+                          target.note ? " with-note" : ""
+                        }`}
+                        disabled={missing}
+                        title={missing ? t.chatTargetChanged : t.chatFocusPartHint}
+                        onClick={() => {
+                          if (!missing) onFocusPart?.(target.partId);
+                        }}
+                      >
+                        <span className="msg-user-target-part">{target.partName}</span>
+                        {target.note && <span className="msg-user-target-note">{target.note}</span>}
+                        {missing && (
+                          <span className="msg-user-target-stale">{t.chatTargetChanged}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               {entry.text}
             </div>
           ) : (
             <div
               key={entry.id}
-              className="msg-agent"
-              style={entry.tone === "error" ? { color: "#8a352c" } : undefined}
+              className={`msg-agent${
+                entry.tone === "error"
+                  ? entry.text.startsWith("⛔") || (entry.check?.errors ?? 0) > 0
+                    ? " msg-error"
+                    : " msg-warn"
+                  : ""
+              }`}
             >
               <div className="role">
-                <span className="dot" style={{ width: 5, height: 5, borderRadius: 3, background: "#3c7a63" }} />
+                <span
+                  className="dot"
+                  style={{ width: 5, height: 5, borderRadius: 3, background: "#3c7a63" }}
+                />
                 Family agent
               </div>
-              <div className="body">{entry.text}</div>
+              <div className="body">
+                <InlineCode text={entry.text} />
+              </div>
+              {entry.details && (
+                <details className="msg-details" data-testid="chat-details">
+                  <summary>{t.chatErrorDetails}</summary>
+                  <pre>{entry.details}</pre>
+                </details>
+              )}
+              {entry.changes &&
+                (entry.changes.parts.length > 0 || entry.changes.parameters.length > 0) && (
+                  <div className="agent-changes" data-testid="chat-changes">
+                    <div className="agent-section-title">{t.chatChangesTitle}</div>
+                    <ul className="change-list">
+                      {entry.changes.parts.slice(0, 6).map((part) => {
+                        const label =
+                          part.kind === "added"
+                            ? t.chatPartAdded
+                            : part.kind === "removed"
+                              ? t.chatPartRemoved
+                              : t.chatPartUpdated;
+                        return (
+                          <li
+                            key={`${part.kind}-${part.id}`}
+                            className={`change-part ${part.kind}`}
+                          >
+                            <span className="change-kind">{label}</span>
+                            {part.kind === "removed" ? (
+                              <span className="change-name">{part.name}</span>
+                            ) : (
+                              <button
+                                type="button"
+                                className="chat-part-link"
+                                onClick={() => onFocusPart?.(part.id)}
+                                title={t.chatFocusPartHint}
+                              >
+                                {part.name}
+                              </button>
+                            )}
+                          </li>
+                        );
+                      })}
+                      {entry.changes.parts.length > 6 && (
+                        <li className="change-more">
+                          {t.chatMoreChanges(entry.changes.parts.length - 6)}
+                        </li>
+                      )}
+                      {entry.changes.parameters.slice(0, 6).map((parameter) => {
+                        const label =
+                          parameter.kind === "added"
+                            ? t.chatParamAdded
+                            : parameter.kind === "removed"
+                              ? t.chatParamRemoved
+                              : t.chatParamUpdated;
+                        const values =
+                          parameter.kind === "removed"
+                            ? parameter.from
+                            : parameter.kind === "added"
+                              ? parameter.to
+                              : `${parameter.from} → ${parameter.to}`;
+                        return (
+                          <li
+                            key={`${parameter.kind}-${parameter.name}`}
+                            className={`change-parameter ${parameter.kind}`}
+                          >
+                            <span className="change-kind">{label}</span>
+                            <span className="change-name">{parameter.name}</span>
+                            {values && <code className="change-values">{values}</code>}
+                          </li>
+                        );
+                      })}
+                      {entry.changes.parameters.length > 6 && (
+                        <li className="change-more">
+                          {t.chatMoreChanges(entry.changes.parameters.length - 6)}
+                        </li>
+                      )}
+                    </ul>
+                  </div>
+                )}
+              {entry.check &&
+                (() => {
+                  const hasDetails =
+                    entry.issues?.length ||
+                    entry.warnings?.length ||
+                    (entry.check?.missing?.length ?? 0) > 0;
+                  const status = entry.check!.errors
+                    ? t.chatCheckErrors(entry.check!.errors)
+                    : entry.check!.warnings
+                      ? t.chatCheckWarnings(entry.check!.warnings)
+                      : (entry.check!.missing?.length ?? 0) > 0
+                        ? t.chatCheckIncomplete(entry.check!.missing!.length)
+                        : t.chatCheckOk;
+                  const tone = entry.check!.ok && !entry.check!.warnings ? "is-ok" : "has-warning";
+                  const content = (
+                    <>
+                      {entry.check!.missing && entry.check!.missing.length > 0 && (
+                        <ul className="check-missing">
+                          {entry.check!.missing.map((item, index) => (
+                            <li key={index}>{item}</li>
+                          ))}
+                        </ul>
+                      )}
+                      {entry.issues && entry.issues.length > 0 && (
+                        <div className="check-issues">
+                          {entry.issues.map((issue, index) => {
+                            const partId = issue.path.startsWith("logic.")
+                              ? (issue.path.split(".").pop() ?? null)
+                              : null;
+                            return (
+                              <div
+                                key={`${issue.path}-${index}`}
+                                className={`issue ${issue.severity}${partId ? " clickable" : ""}`}
+                                onClick={partId ? () => onFocusPart?.(partId) : undefined}
+                                title={partId ? t.chatFocusPartHint : undefined}
+                              >
+                                <span className="tag">{issue.severity}</span>
+                                <span>
+                                  <span className="where">{issue.path}</span>
+                                  {localizeIssue(issue.message, issue.code, issue.params)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {entry.warnings && entry.warnings.length > 0 && (
+                        <ul className="warnings-list check-warnings">
+                          {entry.warnings.map((warning, index) => (
+                            <li key={index}>{warning}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </>
+                  );
+                  return hasDetails ? (
+                    <details
+                      className={`agent-check ${tone}`}
+                      open={Boolean(entry.check!.errors || entry.check!.missing?.length)}
+                    >
+                      <summary>
+                        <span className="check-title">{t.chatCheckTitle}</span>
+                        <span className="check-status">{status}</span>
+                      </summary>
+                      {content}
+                    </details>
+                  ) : (
+                    <div className={`agent-check ${tone}`}>
+                      <span className="check-title">{t.chatCheckTitle}</span>
+                      <span className="check-status">{status}</span>
+                    </div>
+                  );
+                })()}
               {entry.notes && entry.notes.length > 0 && (
                 <div className="agent-assumptions">
-                  <div className="assumptions-title">Giả định & Câu hỏi từ Agent (Assumptions & Questions)</div>
+                  <div className="assumptions-title">
+                    {entry.check || entry.changes ? t.chatAssumptionsTitle : t.chatNotesTitle}
+                  </div>
                   <ul className="assumptions-list">
                     {entry.notes.map((note, idx) => (
-                      <li key={idx}>{note}</li>
+                      <li key={idx}>
+                        <InlineCode text={note} />
+                      </li>
                     ))}
                   </ul>
                 </div>
               )}
-              {entry.meta && <div className="meta">{entry.meta}</div>}
-              {entry.issues && entry.issues.length > 0 && (
+              {entry.oldNotes && entry.oldNotes.length > 0 && (
+                <details className="agent-assumptions assumptions-history">
+                  <summary>{t.chatOldAssumptions(entry.oldNotes.length)}</summary>
+                  <ul className="assumptions-list">
+                    {entry.oldNotes.map((note, idx) => (
+                      <li key={idx}>
+                        <InlineCode text={note} />
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              {entry.resolution && entry.resolution.length > 0 && (
+                <details className="agent-resolution">
+                  <summary>{t.chatResolutionTitle}</summary>
+                  <div className="assumptions-head">
+                    <button
+                      type="button"
+                      className="assumptions-csv"
+                      onClick={() => downloadResolutionCsv(entry.resolution!)}
+                    >
+                      {t.chatDownloadCsv}
+                    </button>
+                  </div>
+                  <table className="resolution-table" data-testid="resolution-table">
+                    <thead>
+                      <tr>
+                        <th>{t.parameters}</th>
+                        <th>{t.chatColumnValue}</th>
+                        <th>{t.chatColumnSource}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {entry.resolution.map((row, index) => (
+                        <tr key={`${row.name}-${index}`} className={levelClass(row.level)}>
+                          <td>{row.name}</td>
+                          <td>{String(row.value ?? "")}</td>
+                          <td>{row.source ?? ""}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </details>
+              )}
+              {entry.metaInfo ? (
+                <div className="meta chat-meta-line" data-testid="chat-meta">
+                  {entry.metaInfo.elapsed && (
+                    <span>
+                      <span className="meta-label">{t.chatMetaTime}</span> {entry.metaInfo.elapsed}
+                    </span>
+                  )}
+                  {entry.metaInfo.model && (
+                    <span>
+                      <span className="meta-label">{t.chatMetaModel}</span> {entry.metaInfo.model}
+                    </span>
+                  )}
+                  {entry.metaInfo.calls !== undefined && (
+                    <span>
+                      <span className="meta-label">{t.chatMetaTurns}</span>{" "}
+                      {formatNumber(entry.metaInfo.calls)}
+                    </span>
+                  )}
+                  {(entry.metaInfo.inChars !== undefined ||
+                    entry.metaInfo.outChars !== undefined) && (
+                    <span title={t.chatMetaCharsHint}>
+                      <span className="meta-label">{t.chatMetaChars}</span>{" "}
+                      {formatNumber(entry.metaInfo.inChars ?? 0)} /{" "}
+                      {formatNumber(entry.metaInfo.outChars ?? 0)}
+                    </span>
+                  )}
+                  {entry.metaInfo.cached && (
+                    <span className="meta-muted">{entry.metaInfo.cached}</span>
+                  )}
+                  {entry.metaInfo.local && <span className="meta-muted">⚡ local</span>}
+                </div>
+              ) : (
+                entry.meta && <div className="meta">{entry.meta}</div>
+              )}
+              {!entry.check && entry.warnings && entry.warnings.length > 0 && (
+                <div className="agent-warnings">
+                  <div className="warnings-title">{t.chatWarningsTitle}</div>
+                  <ul className="warnings-list">
+                    {entry.warnings.map((warning, idx) => (
+                      <li key={idx}>{warning}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {!entry.check && entry.issues && entry.issues.length > 0 && (
                 <details className="issues">
-                  <summary>
-                    Details · {entry.issues.length} item{entry.issues.length === 1 ? "" : "s"}
-                  </summary>
+                  <summary>{t.chatIssueCount(entry.issues.length)}</summary>
                   {entry.issues.map((issue, index) => {
                     const partId = issue.path.startsWith("logic.")
-                      ? issue.path.split(".").pop() ?? null
+                      ? (issue.path.split(".").pop() ?? null)
                       : null;
                     return (
                       <div
                         key={`${issue.path}-${index}`}
                         className={`issue ${issue.severity}${partId ? " clickable" : ""}`}
                         onClick={partId ? () => onFocusPart?.(partId) : undefined}
-                        title={partId ? "Chọn và zoom tới part này trong 3D" : undefined}
+                        title={partId ? t.chatFocusPartHint : undefined}
                       >
                         <span className="tag">{issue.severity}</span>
                         <span>
                           <span className="where">{issue.path}</span>
-                          {issue.message}
+                          {localizeIssue(issue.message, issue.code, issue.params)}
                         </span>
                       </div>
                     );
                   })}
                 </details>
+              )}
+              {((entry.changes?.changedPartIds.length ?? 0) > 0 ||
+                entry.undoSpec !== undefined) && (
+                <div className="chat-result-actions">
+                  {(entry.changes?.changedPartIds.length ?? 0) > 0 && onHighlightParts && (
+                    <button
+                      type="button"
+                      className="chat-result-action chat-result-action-primary"
+                      onClick={() => onHighlightParts(entry.changes!.changedPartIds)}
+                    >
+                      {t.chatViewOn3d}
+                    </button>
+                  )}
+                  {entry.undoSpec !== undefined && onUndoSpec && (
+                    <button
+                      type="button"
+                      className="chat-result-action"
+                      onClick={() => onUndoSpec(entry.undoSpec ?? null)}
+                    >
+                      {t.chatUndoThisTurn}
+                    </button>
+                  )}
+                </div>
+              )}
+              {entry.action && (
+                <button
+                  type="button"
+                  className="msg-action"
+                  onClick={() => {
+                    if (entry.action?.kind === "open-api") {
+                      setApiPanelOpen(true);
+                      return;
+                    }
+                    return onAction ? onAction(entry.action!) : onRetry?.();
+                  }}
+                  data-testid="chat-retry"
+                >
+                  {entry.action.label}
+                </button>
               )}
             </div>
           ),
@@ -715,45 +890,123 @@ export function ChatPanel({
 
         {running && (
           <div className="live">
-            <span className="spinner" />
+            <span className="dots-loader" aria-hidden="true">
+              <span className="dot" />
+              <span className="dot" />
+              <span className="dot" />
+            </span>
             <div>
-              <div>{stageMessage || "Working"}</div>
+              <div>{stageMessage || t.chatWorking}</div>
               {stageIssues && stageIssues.length > 0 && (
                 <div className="meta" style={{ fontSize: 11, color: "#8c8e91", marginTop: 3 }}>
-                  {stageIssues[0].message}
+                  {localizeIssue(
+                    stageIssues[0].message,
+                    stageIssues[0].code,
+                    stageIssues[0].params,
+                  )}
                 </div>
               )}
             </div>
           </div>
         )}
 
-        {!isCurrentModelReady && (
-          <div className="banner warn">
-            The design agent is not ready. {statusHint}
-          </div>
+        {!isCurrentModelReady && !running && (
+          <div className="banner warn">{t.chatNotReadyBanner(statusHint)}</div>
         )}
       </div>
 
-      <div className="chat-composer">
+      <div
+        className={`chat-composer${dragging ? " is-dragging" : ""}`}
+        onDragOver={(event) => {
+          if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+          setDragging(true);
+        }}
+        onDragLeave={(event) => {
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+          setDragging(false);
+        }}
+        onDrop={(event) => {
+          if (!event.dataTransfer.files?.length) return;
+          event.preventDefault();
+          setDragging(false);
+          onAttach(Array.from(event.dataTransfer.files));
+        }}
+      >
+        {dragging && <div className="composer-drop-hint">{t.appAttachDropHint}</div>}
+        {targets.length > 0 && (
+          <div className="composer-targets" data-testid="composer-targets">
+            {targets.map((target, index) => (
+              <span
+                key={`${target.partId}-${target.noteId ?? index}`}
+                className={`composer-target${target.note ? " with-note" : ""}${
+                  partIds.includes(target.partId) ? "" : " stale"
+                }`}
+              >
+                <button
+                  type="button"
+                  className="composer-target-name"
+                  title={
+                    partIds.includes(target.partId) ? t.chatFocusPartHint : t.chatTargetChanged
+                  }
+                  disabled={!partIds.includes(target.partId)}
+                  onClick={() => onFocusPart?.(target.partId)}
+                >
+                  {target.partName}
+                </button>
+                {target.note && <span className="composer-target-note">{target.note}</span>}
+                {!partIds.includes(target.partId) && (
+                  <span className="composer-target-stale">{t.chatTargetChanged}</span>
+                )}
+                <button
+                  type="button"
+                  className="composer-target-remove"
+                  title={t.chatRemoveTarget}
+                  aria-label={t.chatRemoveTarget}
+                  onClick={() => onRemoveTarget?.(index)}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
         {attachments.length > 0 && (
-          <div className="attachments-list">
+          <div className="attachments-list" data-testid="attachments-list">
+            <span className="attachments-count" data-testid="attachments-count">
+              {t.appAttachRemaining(
+                formatNumber(MAX_CHAT_ATTACHMENTS),
+                formatNumber(MAX_CHAT_ATTACHMENTS - attachments.length),
+              )}
+            </span>
             {attachments.map((doc, idx) => {
               const showThumb = isImageDocument(doc) && Boolean(doc.url);
               return (
-                <div key={`${doc.path}-${idx}`} className={`attachment-chip${showThumb ? " image" : ""}`}>
+                <div
+                  key={`${doc.path}-${idx}`}
+                  className={`attachment-chip${showThumb ? " image" : ""}`}
+                >
                   {showThumb ? (
                     <button
                       type="button"
                       className="attachment-thumb"
                       onClick={() => setPreview(doc)}
                       title={doc.name}
-                      aria-label={`View ${doc.name}`}
+                      aria-label={t.chatViewImage(doc.name)}
                     >
                       <img src={doc.url} alt={doc.name} draggable={false} />
                     </button>
                   ) : (
                     <>
-                      <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+                      <svg
+                        width="11"
+                        height="11"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                      >
                         <path d="M9.5 4.5 5 9a2.1 2.1 0 0 0 3 3l5-5a3.2 3.2 0 0 0-4.5-4.5L3 8a4.2 4.2 0 0 0 6 6l4-4" />
                       </svg>
                       <span className="name" title={doc.name}>
@@ -766,7 +1019,7 @@ export function ChatPanel({
                     type="button"
                     className="remove"
                     onClick={() => onRemoveAttachment(idx)}
-                    aria-label="Remove attachment"
+                    aria-label={t.chatRemoveAttachment}
                   >
                     ×
                   </button>
@@ -782,10 +1035,10 @@ export function ChatPanel({
           rows={1}
           placeholder={
             uploading
-              ? "Uploading document(s)…"
+              ? t.chatPlaceholderUploading
               : disabled
-                ? "Waiting for the agent…"
-                : "Ask for a change or paste multiple images (Ctrl+V)"
+                ? t.chatPlaceholderWaiting
+                : t.chatPlaceholder
           }
           onPaste={(event) => {
             const items = event.clipboardData?.items;
@@ -797,7 +1050,9 @@ export function ChatPanel({
                 const blob = item.getAsFile();
                 if (blob) {
                   const ext = item.type.split("/")[1] || "png";
-                  const file = new File([blob], `pasted-drawing-${Date.now()}-${i + 1}.${ext}`, { type: item.type });
+                  const file = new File([blob], `pasted-drawing-${Date.now()}-${i + 1}.${ext}`, {
+                    type: item.type,
+                  });
                   imageFiles.push(file);
                 }
               }
@@ -807,11 +1062,25 @@ export function ChatPanel({
               onAttach(imageFiles);
             }
           }}
+          onDrop={(event) => {
+            if (!event.dataTransfer.files?.length) return;
+            event.preventDefault();
+            event.stopPropagation();
+            setDragging(false);
+            onAttach(Array.from(event.dataTransfer.files));
+          }}
           onChange={(event) => {
             setDraft(event.target.value);
             const node = event.currentTarget;
+            // Grow from one to six lines, then scroll inside the box.
             node.style.height = "auto";
-            node.style.height = `${Math.min(node.scrollHeight, 120)}px`;
+            const styles = getComputedStyle(node);
+            const line = parseFloat(styles.lineHeight) || 18;
+            const padding =
+              (parseFloat(styles.paddingTop) || 0) + (parseFloat(styles.paddingBottom) || 0);
+            const max = line * 6 + padding;
+            node.style.height = `${Math.min(node.scrollHeight, max)}px`;
+            node.style.overflowY = node.scrollHeight > max ? "auto" : "hidden";
           }}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.shiftKey) {
@@ -825,24 +1094,55 @@ export function ChatPanel({
           type="button"
           className="attach"
           onClick={() => fileRef.current?.click()}
-          disabled={disabled}
-          title="Attach a datasheet, drawing or schedule (PDF, image, Word, Excel)"
-          aria-label="Attach a document"
+          disabled={disabled || attachments.length >= MAX_CHAT_ATTACHMENTS}
+          title={
+            attachments.length >= MAX_CHAT_ATTACHMENTS
+              ? t.appAttachRemaining(formatNumber(MAX_CHAT_ATTACHMENTS), formatNumber(0))
+              : t.chatAttach
+          }
+          aria-label={t.chatAttach}
         >
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 16 16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.4"
+          >
             <path d="M9.5 4.5 5 9a2.1 2.1 0 0 0 3 3l5-5a3.2 3.2 0 0 0-4.5-4.5L3 8a4.2 4.2 0 0 0 6 6l4-4" />
           </svg>
         </button>
 
         {running ? (
-          <button type="button" className="send stop" onClick={onStop} title="Stop the agent" aria-label="Stop">
+          <button
+            type="button"
+            className="send stop"
+            onClick={onStop}
+            title={t.chatStop}
+            aria-label={t.chatStop}
+          >
             <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor">
               <rect x="1" y="1" width="8" height="8" rx="1.5" />
             </svg>
           </button>
         ) : (
-          <button type="button" className="send" onClick={submit} disabled={disabled || !draft.trim()} aria-label="Send">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+          <button
+            type="button"
+            className="send"
+            data-testid="chat-send"
+            onClick={submit}
+            disabled={disabled || !draft.trim()}
+            aria-label={t.chatSend}
+          >
+            <svg
+              width="14"
+              height="14"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+            >
               <path d="M8 13V3M4 7l4-4 4 4" />
             </svg>
           </button>
@@ -867,7 +1167,7 @@ export function ChatPanel({
           className="attachment-preview"
           role="dialog"
           aria-modal="true"
-          aria-label={`Xem ${preview.name}`}
+          aria-label={t.chatViewImage(preview.name)}
           onClick={() => setPreview(null)}
         >
           <div className="attachment-preview-panel" onClick={(event) => event.stopPropagation()}>
@@ -879,8 +1179,8 @@ export function ChatPanel({
                 type="button"
                 className="attachment-preview-close"
                 onClick={() => setPreview(null)}
-                aria-label="Đóng ảnh"
-                title="Đóng"
+                aria-label={t.chatClosePreview}
+                title={t.close}
               >
                 ×
               </button>
@@ -888,7 +1188,7 @@ export function ChatPanel({
             {preview.url ? (
               <img className="attachment-preview-image" src={preview.url} alt={preview.name} />
             ) : (
-              <div className="attachment-preview-empty">Ảnh không có URL để hiển thị.</div>
+              <div className="attachment-preview-empty">{t.chatPreviewEmpty}</div>
             )}
           </div>
         </div>
